@@ -40,6 +40,7 @@
 // ──────────────────────────────────────────────────────────────
 import { createServiceClient } from "@/lib/supabase/server";
 import {
+  auditLog,
   authenticateRequest,
   getSessionResults,
   json,
@@ -229,7 +230,10 @@ export async function POST(request: Request) {
   //    failure must not undo the accept; saveComparisonReport handles this).
   await saveComparisonReport(pairing.id, fromResults!, toResults!);
 
-  // 9. Notify the requester (best-effort).
+  // 9. Audit (non-fatal).
+  await auditLog(userId, "connection.accept", "pairings", pairing.id, { request_id: id });
+
+  // 10. Notify the requester (best-effort).
   await sendNotification(
     service,
     req.from_user_id,

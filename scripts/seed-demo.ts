@@ -1,6 +1,10 @@
 import { createClient } from '@supabase/supabase-js'
+import { assertSafeToSeed } from './seed-guard'
 
-/** Seeds five deterministic demo personas. Requires SUPABASE_SERVICE_ROLE_KEY and applied migrations. */
+/**
+ * Seeds five deterministic demo personas. Requires SUPABASE_SERVICE_ROLE_KEY, SEED_DEMO_PASSWORD
+ * and applied migrations. Refuses any database that has non-demo accounts.
+ */
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL
 const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY
 if (!url || !serviceKey) throw new Error('Set NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY')
@@ -23,6 +27,10 @@ async function call<T>(label: string, query: PromiseLike<{ data: T; error: any }
   return data
 }
 async function main() {
+  const password = process.env.SEED_DEMO_PASSWORD
+  const { data: current, error: listError } = await db.auth.admin.listUsers({ perPage: 1000 })
+  if (listError) throw new Error(`list users: ${listError.message}`)
+  assertSafeToSeed(password, current.users.map((user) => user.email))
   for (const persona of personas) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const existing = await db.auth.admin.listUsers({ perPage: 1000 }) as any
@@ -32,7 +40,7 @@ async function main() {
       userId = found.id
     } else {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const created = await db.auth.admin.createUser({ email: persona.email, password: 'Demo123!', email_confirm: true, user_metadata: { full_name: persona.name, display_name: persona.name.split(' ')[0] } }) as any
+      const created = await db.auth.admin.createUser({ email: persona.email, password, email_confirm: true, user_metadata: { full_name: persona.name, display_name: persona.name.split(' ')[0] } }) as any
       if (created.error) throw new Error(`create ${persona.email}: ${created.error.message}`)
       userId = created.data.user!.id
     }
@@ -92,6 +100,6 @@ async function main() {
   await call('premium insights', db.from('ai_insights').insert({ user_id: marcusId, session_id: marcusSession, blueprint_summary: 'Marcus shows strong relationship readiness and a grounded approach to partnership.', personal_strengths: ['Reliability', 'Long-term thinking'], growth_opportunities: ['Expressing needs early'], reflection_questions: ['What support helps you stay open?'], communication_recommendations: ['Name appreciation regularly'], relationship_readiness: { score: 88, summary: 'Strong readiness.' } }))
   await call('pending invite', db.from('pairings').upsert({ invite_code: 'DEMO-MARCUS-PENDING', inviter_user_id: marcusId, inviter_session_id: marcusSession, status: 'pending' }, { onConflict: 'invite_code' }))
   await call('accepted invite', db.from('pairings').upsert({ invite_code: 'DEMO-MARCUS-ACCEPTED', inviter_user_id: marcusId, inviter_session_id: marcusSession, invitee_user_id: sarahId, invitee_session_id: sessions.get('demo-single@solidground.ai'), status: 'accepted' }, { onConflict: 'invite_code' }))
-  console.log(`Seeded ${personas.length} demo users. Password for all: Demo123!`)
+  console.log(`Seeded ${personas.length} demo users with the password from SEED_DEMO_PASSWORD`)
 }
 main().catch((error: unknown) => { console.error(error); process.exitCode = 1 })

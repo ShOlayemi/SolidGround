@@ -2,6 +2,7 @@
 
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { requireAdmin } from "@/lib/admin/auth";
+import { canBootstrapAdmin } from "@/lib/admin/bootstrap";
 import { sanitizeUserSearch } from "@/lib/admin/search";
 import type { AdminStats, AdminProfile, UserRole } from "@/types";
 
@@ -211,15 +212,18 @@ export async function makeAdmin(): Promise<{ success: boolean; error?: string }>
     const supabase = await createClient();
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return { success: false, error: "Not authenticated" };
+    if (!canBootstrapAdmin(user)) return { success: false, error: "This account cannot claim the admin role." };
 
     // Check if any admin already exists — use service client to bypass RLS
     const serviceClient = await createServiceClient();
-    const { count } = await serviceClient
+    const { count, error: countError } = await serviceClient
       .from("profiles")
       .select("*", { count: "exact", head: true })
       .eq("role", "admin");
+    // Fail closed: an unreadable count must not look like "no admins".
+    if (countError || typeof count !== "number") return { success: false, error: "Could not check for existing admins." };
 
-    if (count && count > 0) {
+    if (count > 0) {
       return { success: false, error: "Admin already exists. Only an existing admin can promote new admins." };
     }
 

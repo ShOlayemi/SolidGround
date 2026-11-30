@@ -1,5 +1,5 @@
 -- SolidGround AI demo data seed. Apply migrations 001-021 first, then run scripts/seed-demo.ts
--- Auth users (and Demo123! passwords) are intentionally created by the TypeScript Admin API.
+-- Auth users (and their passwords) are intentionally created by the TypeScript Admin API.
 -- This SQL is safe to re-run after those users exist.
 DO $$
 DECLARE
@@ -13,6 +13,11 @@ DECLARE
   answers jsonb := '{}'::jsonb; category_data jsonb := '{}'::jsonb;
   i integer; c text;
 BEGIN
+  IF EXISTS (SELECT 1 FROM auth.users WHERE email IS NULL OR lower(email) NOT IN (
+    'demo-single@solidground.ai', 'demo-james@solidground.ai', 'demo-emma@solidground.ai',
+    'demo-premium@solidground.ai', 'demo-admin@solidground.ai')) THEN
+    RAISE EXCEPTION 'Refusing to seed: this database has non-demo accounts';
+  END IF;
   IF sarah IS NULL OR james IS NULL OR emma IS NULL OR marcus IS NULL OR admin_id IS NULL THEN
     RAISE EXCEPTION 'Run seed-demo.ts first: all five demo auth users are required';
   END IF;

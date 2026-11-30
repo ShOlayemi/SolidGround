@@ -1,6 +1,7 @@
 "use server";
 
 import { createClient } from "@/lib/supabase/server";
+import { auditLog } from "@/lib/audit";
 import type {
   Profile,
   ProfileUpdatePayload,
@@ -190,18 +191,9 @@ export async function updateProfile(
   }
 
   // Log to audit_logs
-  try {
-    await supabase.from("audit_logs").insert({
-      user_id: userId,
-      action: "profile.update",
-      resource: "profiles",
-      resource_id: userId,
-      details: { updated_fields: Object.keys(updateData) },
-    });
-  } catch (auditError) {
-    // Non-fatal — don't fail the request if audit logging fails
-    console.error("Audit log error:", auditError);
-  }
+  await auditLog(supabase, userId, "profile.update", "profiles", userId, {
+    updated_fields: Object.keys(updateData),
+  });
 
   return { success: true };
 }
@@ -230,17 +222,7 @@ export async function updateAvatarUrl(
   }
 
   // Log to audit_logs
-  try {
-    await supabase.from("audit_logs").insert({
-      user_id: user.id,
-      action: "profile.avatar_update",
-      resource: "profiles",
-      resource_id: user.id,
-      details: { avatar_url: avatarUrl },
-    });
-  } catch (auditError) {
-    console.error("Audit log error:", auditError);
-  }
+  await auditLog(supabase, user.id, "profile.avatar_update", "profiles", user.id, { avatar_url: avatarUrl });
 
   return { success: true };
 }

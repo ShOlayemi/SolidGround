@@ -2,6 +2,7 @@
 
 import { createClient } from "@/lib/supabase/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { auditLog } from "@/lib/audit";
 import { QUESTIONS, getQuestionById, CATEGORY_ORDER, CATEGORY_LABELS } from "./questions";
 import type { RelationshipType } from "@/types";
 import type {
@@ -29,28 +30,6 @@ async function requireUserId(): Promise<AuthResult> {
     return { success: false, error: "Not authenticated." };
   }
   return { success: true, userId: user.id, supabase };
-}
-
-/** Write a non-fatal audit log entry. */
-async function auditLog(
-  supabase: SupabaseClient,
-  userId: string,
-  action: string,
-  resource: string,
-  resourceId: string,
-  details: Record<string, unknown>,
-) {
-  try {
-    await supabase.from("audit_logs").insert({
-      user_id: userId,
-      action,
-      resource,
-      resource_id: resourceId,
-      details,
-    });
-  } catch (err) {
-    console.error("Audit log error:", err);
-  }
 }
 
 /** Validate an answer value against the expected question type. */

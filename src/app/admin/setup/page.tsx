@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { Shield, AlertTriangle } from "lucide-react";
-import { hasExistingAdmin, makeAdmin } from "@/lib/admin/actions";
+import { hasExistingAdmin } from "@/lib/admin/actions";
+import { canBootstrapAdmin } from "@/lib/admin/bootstrap";
 import { getSession } from "@/lib/auth/actions";
 import { SetupForm } from "./SetupForm";
 
@@ -12,6 +13,7 @@ export const metadata: Metadata = {
 export default async function AdminSetupPage() {
   const session = await getSession();
   if (!session) redirect("/login");
+  if (!canBootstrapAdmin(session.user)) redirect("/dashboard");
 
   const alreadyHasAdmin = await hasExistingAdmin();
 
@@ -45,7 +47,7 @@ export default async function AdminSetupPage() {
           Admin Setup
         </h1>
         <p className="mt-2 text-center text-sm text-text-secondary">
-          No administrator exists yet. As the first user, you can claim the admin role to manage the platform.
+          No administrator exists yet. You can claim the admin role to manage the platform.
         </p>
         <SetupForm />
       </div>

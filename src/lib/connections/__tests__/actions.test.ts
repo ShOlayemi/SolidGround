@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { mockSupabase } from "@/lib/__tests__/helpers/supabaseMock";
 import {
   discoverUsers,
@@ -180,6 +180,37 @@ describe("connection actions", () => {
     expect(result).toEqual({ success: false, error: "Could not update request." });
     expect(mockSupabase.tables.connection_requests[0].status).toBe("pending");
     expect(mockSupabase.tables.pairings ?? []).toHaveLength(0);
+  });
+
+  it("respondToConnectionRequest with accept writes an audit entry", async () => {
+    mockSupabase.setSession(USER_B);
+    seedRequest();
+    seedBlueprint(USER_A, "session-a");
+    seedBlueprint(USER_B, "session-b");
+
+    const result = await respondToConnectionRequest(REQUEST_ID, true);
+
+    expect(mockSupabase.tables.audit_logs).toHaveLength(1);
+    expect(mockSupabase.tables.audit_logs[0]).toMatchObject({
+      user_id: USER_B,
+      action: "connection.accept",
+      resource_id: result.pairingId,
+    });
+  });
+
+  it("a failed audit entry is reported but does not block the accept", async () => {
+    mockSupabase.setSession(USER_B);
+    seedRequest();
+    seedBlueprint(USER_A, "session-a");
+    seedBlueprint(USER_B, "session-b");
+    mockSupabase.failTable("audit_logs", "denied");
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const result = await respondToConnectionRequest(REQUEST_ID, true);
+
+    expect(result.success).toBe(true);
+    expect(logged).toHaveBeenCalledWith("Audit log error (connection.accept):", "denied");
+    logged.mockRestore();
   });
 
   it("respondToConnectionRequest with accept creates pairing and updates status", async () => {

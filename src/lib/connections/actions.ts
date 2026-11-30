@@ -1,6 +1,7 @@
 "use server";
 
 import { createClient, createServiceClient } from "@/lib/supabase/server";
+import { auditLog } from "@/lib/audit";
 import { usersAreBlocked } from "@/lib/pairings/blocked";
 import { createNotification } from "@/lib/notifications/actions";
 import { computeAlignment, generateComparisonReport } from "@/lib/pairings/alignment";
@@ -134,6 +135,7 @@ export async function respondToConnectionRequest(requestId: string, accept: bool
     console.error("Failed to save comparison report:", error);
   }
 
+  await auditLog(a.supabase, a.userId, "connection.accept", "pairings", pairing.id, { request_id: requestId });
   await createNotification(req.from_user_id, "connection_accepted", "Connection accepted", "Your connection request was accepted. Your Alignment Match is ready.", { pairing_id: pairing.id, href: `/dashboard/pairings/${pairing.id}` });
   return { success: true, pairingId: pairing.id };
 }

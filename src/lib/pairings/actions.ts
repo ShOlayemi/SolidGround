@@ -7,6 +7,7 @@
 import { createClient } from "@/lib/supabase/server";
 import { createServiceClient } from "@/lib/supabase/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { auditLog } from "@/lib/audit";
 import type { RelationshipType } from "@/types";
 import type {
   PairingWithNames,
@@ -34,27 +35,6 @@ async function requireUserId(): Promise<AuthResult> {
     return { success: false, error: "Not authenticated." };
   }
   return { success: true, userId: user.id, supabase };
-}
-
-async function auditLog(
-  supabase: SupabaseClient,
-  userId: string,
-  action: string,
-  resource: string,
-  resourceId: string,
-  details: Record<string, unknown>,
-): Promise<void> {
-  try {
-    await supabase.from("audit_logs").insert({
-      user_id: userId,
-      action,
-      resource,
-      resource_id: resourceId,
-      details,
-    });
-  } catch (err) {
-    console.error("Audit log error:", err);
-  }
 }
 
 /** Fetch BlueprintResults for a session (must belong to user). */

@@ -34,6 +34,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createServiceClient } from "@/lib/supabase/server";
+import { auditLog as writeAuditLog } from "@/lib/audit";
 import { generateComparisonReport } from "./alignment";
 import type { BlueprintResults } from "@/lib/scoring/types";
 import type { ComparisonReport, RelationshipType } from "@/types";
@@ -98,16 +99,9 @@ export async function auditLog(
   details: Record<string, unknown>,
 ): Promise<void> {
   try {
-    const service = await createServiceClient();
-    await service.from("audit_logs").insert({
-      user_id: userId,
-      action,
-      resource,
-      resource_id: resourceId,
-      details,
-    });
+    await writeAuditLog(await createServiceClient(), userId, action, resource, resourceId, details);
   } catch (err) {
-    console.error("Audit log error:", err);
+    console.error(`Audit log error (${action}):`, err);
   }
 }
 

@@ -25,7 +25,7 @@ bun test                                              # full suite
 bun test src/lib/scoring/__tests__/engine.test.ts     # one file
 bun test -t "selects MockProvider"                    # by test name
 bun run migrate                      # apply supabase/migrations; needs DATABASE_URL or SUPABASE_DB_URL
-bun run seed-demo                    # demo personas; writes with the service-role key
+bun run seed-demo                    # demo personas; needs SEED_DEMO_PASSWORD, refuses databases with real accounts
 bun run validate-env                 # strict env check run in CI
 ```
 
@@ -88,9 +88,10 @@ Sessions and pairings carry `romantic` or `platonic`. User-facing copy and AI te
 
 ### Access control and integrations
 
-- `src/middleware.ts` guards `/dashboard` and `/admin` only. Admin actions must also call `requireAdmin()` (ranks: admin > moderator > support > user).
+- `src/middleware.ts` guards `/dashboard` and `/admin` only. Admin actions must also call `requireAdmin()` (ranks: admin > moderator > support > user). Only `ADMIN_BOOTSTRAP_EMAIL` can claim the first admin role at `/admin/setup`.
 - Billing gates exist (`src/lib/billing`), but every plan is currently unlimited and Stripe is not integrated.
 - `createNotification()` writes the in-app notification and fires a best-effort Expo push, which is skipped without `EXPO_ACCESS_TOKEN`.
+- Write audit rows with `auditLog` (`src/lib/audit.ts`; mobile routes use the one in `mobile-api.ts`). Supabase returns errors rather than throwing, so a bare insert fails silently.
 - Sentry is a stub: if `SENTRY_DSN` is set, `captureError` currently drops errors silently.
 
 ### Documentation that is out of date
