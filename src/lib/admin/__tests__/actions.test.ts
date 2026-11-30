@@ -8,7 +8,7 @@
 // length — while preserving real name characters like spaces.
 // ──────────────────────────────────────────────────────────────
 import { describe, it, expect } from "vitest";
-import { sanitizeUserSearch } from "@/lib/admin/actions";
+import { sanitizeUserSearch } from "@/lib/admin/search";
 
 const FORBIDDEN = /[%,.()*!]/;
 
