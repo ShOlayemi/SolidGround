@@ -14,6 +14,7 @@ import type {
   PairingMessage,
 } from "@/types";
 import { computeAlignment, generateComparisonReport } from "./alignment";
+import { usersAreBlocked } from "./blocked";
 import type { BlueprintResults } from "@/lib/scoring/types";
 import { sendPartnerInviteEmail } from "@/lib/email/send";
 import { createNotification } from "@/lib/notifications/actions";
@@ -27,12 +28,12 @@ type AuthResult =
 async function requireUserId(): Promise<AuthResult> {
   const supabase = await createClient();
   const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  if (!session) {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) {
     return { success: false, error: "Not authenticated." };
   }
-  return { success: true, userId: session.user.id, supabase };
+  return { success: true, userId: user.id, supabase };
 }
 
 async function auditLog(
@@ -285,6 +286,18 @@ export async function acceptInvite(
   }
   if (pairing.inviter_user_id === userId) {
     return { success: false, error: "You cannot accept your own invite." };
+  }
+
+  // Compare the two users directly: a pending pairing has no invitee yet, so
+  // pairingIsBlocked() could never match. Same copy as an unavailable invite
+  // so the caller cannot learn that a block exists; fail closed on error.
+  try {
+    if (await usersAreBlocked(serviceClientForPairing, pairing.inviter_user_id, userId)) {
+      return { success: false, error: "This invite is no longer available." };
+    }
+  } catch (err) {
+    console.error("[acceptInvite] Block check error:", err);
+    return { success: false, error: "Failed to accept invite." };
   }
 
   // Find invitee's completed session with results

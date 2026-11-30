@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { mockSupabase } from "@/lib/__tests__/helpers/supabaseMock";
 import {
+  discoverUsers,
   sendConnectionRequest,
   getConnectionRequests,
   respondToConnectionRequest,
@@ -47,6 +48,29 @@ function seedRequest(status: "pending" | "accepted" | "declined" = "pending", re
 function seedBlock(blockerUserId: string, blockedUserId: string): void {
   mockSupabase.seed("blocked_users", [{ blocker_user_id: blockerUserId, blocked_user_id: blockedUserId }]);
 }
+
+describe("discoverUsers", () => {
+  beforeEach(() => {
+    mockSupabase.reset();
+    mockSupabase.setSession(USER_A);
+    for (const id of [USER_B, "user-hidden", "user-blocked", "user-blocker"]) {
+      seedBlueprint(id, `session-${id}`);
+      mockSupabase.seed("profiles", [{ id, display_name: id, full_name: id, discoverable: id !== "user-hidden" }]);
+    }
+    seedBlock(USER_A, "user-blocked");
+    seedBlock("user-blocker", USER_A);
+  });
+
+  it("hides opted-out users and blocks in either direction", async () => {
+    const result = await discoverUsers();
+    expect(result.users.map((u) => u.id)).toEqual([USER_B]);
+  });
+
+  it("lists nobody when the block check fails", async () => {
+    mockSupabase.failTable("blocked_users", "db down");
+    expect(await discoverUsers()).toMatchObject({ success: false, users: [] });
+  });
+});
 
 describe("connection actions", () => {
   beforeEach(() => mockSupabase.reset());

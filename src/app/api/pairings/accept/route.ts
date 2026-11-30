@@ -46,7 +46,7 @@ import {
   optionsResponse,
   saveComparisonReport,
 } from "@/lib/pairings/mobile-api";
-import { pairingIsBlocked } from "@/lib/pairings/blocked";
+import { usersAreBlocked } from "@/lib/pairings/blocked";
 import type { BlueprintResults } from "@/lib/scoring/types";
 
 export const runtime = "nodejs";
@@ -126,7 +126,8 @@ export async function POST(request: Request) {
   //    error via the normal 500 path.
   let isBlocked: boolean;
   try {
-    isBlocked = await pairingIsBlocked(service, p.id);
+    // Not pairingIsBlocked(): a pending pairing has no invitee to match yet.
+    isBlocked = await usersAreBlocked(service, p.inviter_user_id, userId);
   } catch (err) {
     console.error("[api/pairings/accept] Block check error:", err);
     return json({ error: "Failed to load invite." }, 500);

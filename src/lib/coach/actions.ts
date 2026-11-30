@@ -68,12 +68,12 @@ type AuthResult =
 async function requireUserId(): Promise<AuthResult> {
   const supabase = await createClient();
   const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  if (!session) {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) {
     return { success: false, error: "Not authenticated." };
   }
-  return { success: true, userId: session.user.id, supabase };
+  return { success: true, userId: user.id, supabase };
 }
 
 /** Map a coach_messages row to the public CoachMessage shape. */

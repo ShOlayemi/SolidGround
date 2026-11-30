@@ -54,9 +54,9 @@ export default async function InvitePage({ params }: InvitePageProps) {
   // Check auth
   const supabase = await createClient();
   const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  const isAuthenticated = !!session;
+    data: { user },
+  } = await supabase.auth.getUser();
+  const isAuthenticated = !!user;
 
   // If not authenticated, show signup prompt
   if (!isAuthenticated) {
@@ -97,7 +97,7 @@ export default async function InvitePage({ params }: InvitePageProps) {
   const { data: completedSession } = await supabase
     .from("assessment_sessions")
     .select("id")
-    .eq("user_id", session.user.id)
+    .eq("user_id", user.id)
     .eq("status", "completed")
     .order("completed_at", { ascending: false })
     .limit(1)
@@ -112,7 +112,7 @@ export default async function InvitePage({ params }: InvitePageProps) {
       .eq("invite_code", code)
       .single();
 
-    if (pairing && pairing.invitee_user_id === session.user.id) {
+    if (pairing && pairing.invitee_user_id === user.id) {
       redirect(`/dashboard/pairings/${pairing.id}`);
     }
 

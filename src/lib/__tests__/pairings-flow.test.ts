@@ -119,6 +119,36 @@ describe("pairings flow", () => {
     expect(result.error).toBe("Not authenticated.");
   });
 
+  for (const [blocker, blocked] of [[USER_A, USER_B], [USER_B, USER_A]]) {
+    it(`refuses an invite when ${blocker} has blocked ${blocked}`, async () => {
+      mockSupabase.setSession(USER_A);
+      seedCompletedSession(USER_A, SESSION_A);
+      seedBlueprint(USER_A, SESSION_A);
+      const invite = await createInvite(SESSION_A);
+      seedCompletedSession(USER_B, SESSION_B);
+      seedBlueprint(USER_B, SESSION_B);
+      mockSupabase.seed("blocked_users", [{ blocker_user_id: blocker, blocked_user_id: blocked }]);
+
+      mockSupabase.setSession(USER_B);
+      const result = await acceptInvite(invite.inviteCode!);
+
+      expect(result).toEqual({ success: false, error: "This invite is no longer available." });
+      expect(mockSupabase.tables["pairings"][0]).toMatchObject({ status: "pending" });
+    });
+  }
+
+  it("refuses an invite when the block check fails", async () => {
+    mockSupabase.setSession(USER_A);
+    seedCompletedSession(USER_A, SESSION_A);
+    seedBlueprint(USER_A, SESSION_A);
+    const invite = await createInvite(SESSION_A);
+    mockSupabase.failTable("blocked_users", "db down");
+
+    mockSupabase.setSession(USER_B);
+    expect((await acceptInvite(invite.inviteCode!)).success).toBe(false);
+    expect(mockSupabase.tables["pairings"][0]).toMatchObject({ status: "pending" });
+  });
+
   it("accepts an invite, computes alignment and saves a comparison report", async () => {
     // Inviter creates the invite
     mockSupabase.setSession(USER_A);

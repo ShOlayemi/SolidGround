@@ -12,8 +12,8 @@ export type ConnectionRequest = { id: string; from_user_id: string; to_user_id: 
 
 async function auth() {
   const supabase = await createClient();
-  const { data: { session } } = await supabase.auth.getSession();
-  return session ? { supabase, userId: session.user.id } : null;
+  const { data: { user } } = await supabase.auth.getUser();
+  return user ? { supabase, userId: user.id } : null;
 }
 async function latestResults(client: Awaited<ReturnType<typeof createServiceClient>>, userId: string) {
   const { data: session } = await client.from("assessment_sessions").select("id").eq("user_id", userId).eq("status", "completed").order("completed_at", { ascending: false }).limit(1).maybeSingle();
@@ -33,13 +33,18 @@ export async function discoverUsers(query = "", page = 0): Promise<Result<{ user
   const { data: pairings } = await service.from("pairings").select("inviter_user_id,invitee_user_id").or(`inviter_user_id.eq.${a.userId},invitee_user_id.eq.${a.userId}`);
   const paired = new Set((pairings ?? []).flatMap((p) => [p.inviter_user_id, p.invitee_user_id]).filter(Boolean));
   const eligible = ids.filter((id) => !paired.has(id));
-  const { data: profiles } = await service.from("profiles").select("id,display_name,full_name,relationship_status,gender,age,avatar_url,bio").in("id", eligible);
+  const { data: profiles } = await service.from("profiles").select("id,display_name,full_name,relationship_status,gender,age,avatar_url,bio").in("id", eligible).eq("discoverable", true);
   const { data: requests } = await service.from("connection_requests").select("from_user_id,to_user_id").eq("status", "pending").or(`from_user_id.eq.${a.userId},to_user_id.eq.${a.userId}`);
   const reqs = requests ?? [];
   const term = query.trim().toLowerCase();
   const filtered = (profiles ?? []).filter((p) => !term || [p.display_name, p.full_name].some((v) => (v ?? "").toLowerCase().includes(term))).sort((x, y) => (x.display_name ?? x.full_name).localeCompare(y.display_name ?? y.full_name));
-  const start = page * 20; const slice = filtered.slice(start, start + 20);
-  return { success: true, users: slice.map((p) => { const outgoing = reqs.some((r) => r.from_user_id === a.userId && r.to_user_id === p.id); return { ...p, display_name: p.display_name ?? p.full_name, hasPending: outgoing, incomingPending: reqs.some((r) => r.from_user_id === p.id && r.to_user_id === a.userId) }; }), hasMore: start + 20 < filtered.length };
+  // Hide blocked users in either direction; fail closed if the check errors.
+  const { data: blocks, error: blocksError } = await service.from("blocked_users").select("blocker_user_id,blocked_user_id").or(`blocker_user_id.eq.${a.userId},blocked_user_id.eq.${a.userId}`);
+  if (blocksError) return { success: false, users: [], hasMore: false, error: "Failed to load users." };
+  const blocked = new Set((blocks ?? []).flatMap((b) => [b.blocker_user_id, b.blocked_user_id]));
+  const visible = filtered.filter((p) => !blocked.has(p.id));
+  const start = page * 20; const slice = visible.slice(start, start + 20);
+  return { success: true, users: slice.map((p) => { const outgoing = reqs.some((r) => r.from_user_id === a.userId && r.to_user_id === p.id); return { ...p, display_name: p.display_name ?? p.full_name, hasPending: outgoing, incomingPending: reqs.some((r) => r.from_user_id === p.id && r.to_user_id === a.userId) }; }), hasMore: start + 20 < visible.length };
 }
 
 export async function sendConnectionRequest(toUserId: string, relationshipType: RelationshipType = "romantic"): Promise<Result<{}>> {

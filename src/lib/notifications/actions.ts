@@ -16,8 +16,8 @@ const DEFAULT_PREFERENCES: NotificationPreferences = {
 
 async function currentUser(): Promise<{ supabase: SupabaseClient; userId: string } | null> {
   const supabase = await createClient();
-  const { data: { session } } = await supabase.auth.getSession();
-  return session ? { supabase, userId: session.user.id } : null;
+  const { data: { user } } = await supabase.auth.getUser();
+  return user ? { supabase, userId: user.id } : null;
 }
 
 export async function getNotifications(userId: string, page = 0, pageSize = 10): Promise<{ success: boolean; unreadCount: number; notifications: Notification[]; error?: string }> {

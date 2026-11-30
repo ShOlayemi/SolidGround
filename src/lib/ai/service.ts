@@ -197,12 +197,12 @@ export async function getOrGenerateInsights(
     let userId = knownUserId;
     if (!userId) {
       const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (!session) {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (!user) {
         return { success: false, error: "Not authenticated." };
       }
-      userId = session.user.id;
+      userId = user.id;
     }
 
     // ── CACHE CHECK ──────────────────────────────────────────

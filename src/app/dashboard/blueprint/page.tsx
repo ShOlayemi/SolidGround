@@ -46,18 +46,18 @@ export default async function BlueprintPage() {
   // Check for a completed session with results
   const supabase = await createClient();
   const {
-    data: { session },
-  } = await supabase.auth.getSession();
+    data: { user },
+  } = await supabase.auth.getUser();
 
   let completedSessionId: string | null = null;
   let completedResults: Awaited<ReturnType<typeof getResults>> | null = null;
 
-  if (session?.user) {
+  if (user) {
     // Find the most recent completed session
     const { data: completedSession } = await supabase
       .from("assessment_sessions")
       .select("id")
-      .eq("user_id", session.user.id)
+      .eq("user_id", user.id)
       .eq("status", "completed")
       .order("completed_at", { ascending: false })
       .limit(1)

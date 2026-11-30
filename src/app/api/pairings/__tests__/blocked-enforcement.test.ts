@@ -157,6 +157,11 @@ mock.module("@/lib/pairings/blocked", () => ({
     if (blockMode === "throw") throw new Error("rpc exploded");
     return blockMode;
   },
+  // accept compares the two users: a pending pairing has no invitee yet.
+  usersAreBlocked: async (_client: unknown, a: string, b: string) => {
+    if (blockMode === "throw") throw new Error("query exploded");
+    return blockMode && a === "user-inviter" && b === "user-test-1";
+  },
 }));
 
 const { POST: acceptPost, OPTIONS: acceptOptions } = await import("../accept/route");

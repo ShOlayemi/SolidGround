@@ -150,8 +150,13 @@ export async function resetPassword(email: string): Promise<AuthResult> {
   return { success: true };
 }
 
+/**
+ * The signed-in user, verified with Supabase Auth. Deliberately not
+ * supabase.auth.getSession(): that returns the cookie's user object as-is, so
+ * a forged cookie could claim any user id. Returns no tokens.
+ */
 export async function getSession() {
   const supabase = await createClient();
-  const { data } = await supabase.auth.getSession();
-  return data.session ?? null;
+  const { data: { user } } = await supabase.auth.getUser();
+  return user ? { user } : null;
 }

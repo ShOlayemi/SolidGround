@@ -47,13 +47,13 @@ async function currentUser(): Promise<{
 } | null> {
   const supabase = await createClient();
   const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  if (!session) return null;
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return null;
   return {
     supabase,
-    userId: session.user.id,
-    userEmail: session.user.email ?? "",
+    userId: user.id,
+    userEmail: user.email ?? "",
   };
 }
 

@@ -328,7 +328,7 @@ class QueryBuilder {
 export class MockSupabase {
   /** In-memory tables: table name → rows. */
   tables: Record<string, Row[]> = {};
-  /** Auth session returned by auth.getSession() / auth.getUser(). */
+  /** Signed-in user returned by auth.getUser(). */
   session: { user: { id: string; email?: string } } | null = null;
   /** Recorded RPC calls (e.g. create_notification_for_user). */
   rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
@@ -365,7 +365,7 @@ export class MockSupabase {
 
   get client(): {
     auth: {
-      getSession: () => Promise<{ data: { session: { user: { id: string; email?: string } } | null }; error: null }>;
+      getSession: () => Promise<never>;
       getUser: () => Promise<{ data: { user: { id: string; email?: string } | null }; error: { message: string } | null }>;
     };
     rpc: (fn: string, args: Record<string, unknown>) => Promise<{ data: string; error: null }>;
@@ -373,7 +373,10 @@ export class MockSupabase {
   } {
     return {
       auth: {
-        getSession: async () => ({ data: { session: this.session }, error: null }),
+        // Server code must not trust the cookie's unverified user object.
+        getSession: async () => {
+          throw new Error("Use auth.getUser() on the server: getSession() is not verified.");
+        },
         getUser: async () => ({
           data: { user: this.session?.user ?? null },
           error: this.session ? null : { message: "Not authenticated" },

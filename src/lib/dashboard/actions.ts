@@ -21,13 +21,13 @@ export async function getDashboardData(): Promise<DashboardData> {
   try {
     const supabase = await createClient();
     const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session) {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (user) {
       const { data, error } = await supabase
         .from("audit_logs")
         .select("id, user_id, action, resource, resource_id, details, created_at")
-        .eq("user_id", session.user.id)
+        .eq("user_id", user.id)
         .order("created_at", { ascending: false })
         .limit(5);
 
@@ -51,11 +51,11 @@ export async function getDashboardData(): Promise<DashboardData> {
   try {
     const supabase = await createClient();
     const {
-      data: { session },
-    } = await supabase.auth.getSession();
+      data: { user },
+    } = await supabase.auth.getUser();
 
-    if (session) {
-      const userId = session.user.id;
+    if (user) {
+      const userId = user.id;
 
       // Get the most recent assessment_session (any status)
       const { data: recentSession, error: sessionError } = await supabase

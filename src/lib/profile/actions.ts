@@ -37,14 +37,14 @@ export async function getProfile(): Promise<Profile | null> {
   const supabase = await createClient();
 
   const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  if (!session) return null;
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return null;
 
   const { data, error } = await supabase
     .from("profiles")
     .select("*")
-    .eq("id", session.user.id)
+    .eq("id", user.id)
     .maybeSingle();
 
   if (error) {
@@ -56,13 +56,13 @@ export async function getProfile(): Promise<Profile | null> {
   // installed. Repair the missing row from Auth metadata on first dashboard
   // access so the account never falls back to an email prefix.
   if (!data) {
-    const fullName = typeof session.user.user_metadata?.full_name === "string"
-      ? session.user.user_metadata.full_name.trim()
+    const fullName = typeof user.user_metadata?.full_name === "string"
+      ? user.user_metadata.full_name.trim()
       : "";
     if (fullName.length >= 2) {
       const { data: repaired, error: repairError } = await supabase
         .from("profiles")
-        .upsert({ id: session.user.id, full_name: fullName }, { onConflict: "id" })
+        .upsert({ id: user.id, full_name: fullName }, { onConflict: "id" })
         .select("*")
         .single();
       if (!repairError && repaired) return repaired as Profile;
@@ -80,11 +80,11 @@ export async function updateProfile(
   const supabase = await createClient();
 
   const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  if (!session) return { success: false, error: "Not authenticated." };
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { success: false, error: "Not authenticated." };
 
-  const userId = session.user.id;
+  const userId = user.id;
 
   // Validate full_name (required)
   if (!payload.full_name || payload.full_name.trim().length < 2) {
@@ -212,14 +212,14 @@ export async function updateAvatarUrl(
   const supabase = await createClient();
 
   const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  if (!session) return { success: false, error: "Not authenticated." };
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { success: false, error: "Not authenticated." };
 
   const { error } = await supabase
     .from("profiles")
     .update({ avatar_url: avatarUrl })
-    .eq("id", session.user.id);
+    .eq("id", user.id);
 
   if (error) {
     console.error("Error updating avatar:", error);
@@ -232,10 +232,10 @@ export async function updateAvatarUrl(
   // Log to audit_logs
   try {
     await supabase.from("audit_logs").insert({
-      user_id: session.user.id,
+      user_id: user.id,
       action: "profile.avatar_update",
       resource: "profiles",
-      resource_id: session.user.id,
+      resource_id: user.id,
       details: { avatar_url: avatarUrl },
     });
   } catch (auditError) {
