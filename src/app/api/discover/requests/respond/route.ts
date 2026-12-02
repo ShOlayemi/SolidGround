@@ -45,12 +45,12 @@ import {
   getSessionResults,
   json,
   optionsResponse,
-  resolveLatestCompletedSession,
-  saveComparisonReport,
 } from "@/lib/pairings/mobile-api";
 import { usersAreBlocked } from "@/lib/pairings/blocked";
-import { computeAlignment } from "@/lib/pairings/alignment";
+import { computeMatch, findMatchSession, saveMatchReport } from "@/lib/pairings/match";
+import type { Match } from "@/lib/pairings/alignment";
 import type { BlueprintResults } from "@/lib/scoring/types";
+import type { RelationshipType } from "@/types";
 
 export const runtime = "nodejs";
 
@@ -59,19 +59,13 @@ export async function OPTIONS() {
   return optionsResponse();
 }
 
-/**
- * Resolve a user's most recent completed Blueprint results via the
- * service client. Reuses the exported mobile-api helpers
- * (resolveLatestCompletedSession + getSessionResults) — the same steps
- * web's latestResults helper in connections/actions.ts performs; that
- * helper is module-private (not exported), so we compose the shared
- * primitives here rather than duplicating raw queries.
- */
+/** A user's Blueprint results for the assessment to match (service client). */
 async function latestResults(
   service: Awaited<ReturnType<typeof createServiceClient>>,
   userId: string,
+  mode: RelationshipType,
 ): Promise<BlueprintResults | null> {
-  const sessionId = await resolveLatestCompletedSession(service, userId, null);
+  const sessionId = await findMatchSession(service, mode, userId);
   if (!sessionId) return null;
   return getSessionResults(service, sessionId, userId);
 }
@@ -177,18 +171,34 @@ export async function POST(request: Request) {
   //    web flips status first and can leave a dangling 'accepted' request).
   let fromResults: BlueprintResults | null = null;
   let toResults: BlueprintResults | null = null;
+  let match: Match | null = null;
+  const relationshipType = req.relationship_type === "platonic" ? "platonic" : "romantic";
   if (accept) {
-    const [fr, tr] = await Promise.all([
-      latestResults(service, req.from_user_id),
-      latestResults(service, req.to_user_id),
-    ]);
-    fromResults = fr;
-    toResults = tr;
+    try {
+      [fromResults, toResults] = await Promise.all([
+        latestResults(service, req.from_user_id, relationshipType),
+        latestResults(service, req.to_user_id, relationshipType),
+      ]);
+    } catch (err) {
+      console.error("[api/discover/respond] Session error:", err);
+      return json({ error: "Could not update request." }, 500);
+    }
     if (!fromResults || !toResults) {
       return json(
         { error: "Both users must have completed their Blueprint." },
         400,
       );
+    }
+    try {
+      match = await computeMatch(
+        service,
+        relationshipType,
+        { userId: req.from_user_id, sessionId: fromResults.sessionId, results: fromResults },
+        { userId: req.to_user_id, sessionId: toResults.sessionId, results: toResults },
+      );
+    } catch (err) {
+      console.error("[api/discover/respond] Match error:", err);
+      return json({ error: "Could not update request." }, 500);
     }
   }
 
@@ -205,8 +215,6 @@ export async function POST(request: Request) {
 
   // 7. ACCEPT path — create the completed pairing (mirrors the web action:
   //    inviter = requester (from), invitee = accepter (to), status completed).
-  const relationshipType = req.relationship_type === "platonic" ? "platonic" : "romantic";
-  const alignmentResults = computeAlignment(fromResults!, toResults!);
   const { data: pairing, error: pairingError } = await service
     .from("pairings")
     .insert({
@@ -217,7 +225,7 @@ export async function POST(request: Request) {
       invitee_session_id: toResults!.sessionId,
       status: "completed",
       relationship_type: relationshipType,
-      alignment_results: alignmentResults,
+      alignment_results: match!.alignment,
     })
     .select("id")
     .single();
@@ -226,9 +234,9 @@ export async function POST(request: Request) {
     return json({ error: "Failed to create pairing." }, 500);
   }
 
-  // 8. Generate + upsert the comparison report (best-effort — a report
-  //    failure must not undo the accept; saveComparisonReport handles this).
-  await saveComparisonReport(pairing.id, fromResults!, toResults!);
+  // 8. Upsert the comparison report (best-effort — a report failure must
+  //    not undo the accept).
+  await saveMatchReport(service, pairing.id, match!);
 
   // 9. Audit (non-fatal).
   await auditLog(userId, "connection.accept", "pairings", pairing.id, { request_id: id });

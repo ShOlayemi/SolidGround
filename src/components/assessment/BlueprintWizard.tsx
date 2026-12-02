@@ -12,6 +12,7 @@ import {
   saveAnswer,
   completeSession,
 } from "@/lib/assessment/actions";
+import { missingQuestionIds } from "@/lib/assessment/completeness";
 import { acceptInvite } from "@/lib/pairings/actions";
 import { computeResults } from "@/lib/scoring/actions";
 import type {
@@ -67,10 +68,16 @@ for (let ci = 0; ci < CATEGORY_ORDER.length; ci++) {
 
 /* ── Helpers ──────────────────────────────────────────────── */
 
+/** Categories in this assessment: friendships have no children questions. */
+function categoriesFor(mode: "romantic" | "platonic"): AssessmentCategory[] {
+  return mode === "platonic" ? CATEGORY_ORDER.filter((c) => c !== "children") : [...CATEGORY_ORDER];
+}
+
 function computeCategoryProgress(
+  categories: AssessmentCategory[],
   answers: Map<string, unknown>,
 ): CategoryProgressData[] {
-  return CATEGORY_ORDER.map((cat) => {
+  return categories.map((cat) => {
     const qs = getQuestionsByCategory(cat);
     const total = qs.length;
     const answered = qs.filter((q) => answers.has(q.id)).length;
@@ -95,9 +102,8 @@ function findFirstUnansweredInCategory(
   return qs.length - 1; // all answered, return last
 }
 
-function findCategoryStartFlatIndex(cat: AssessmentCategory): number {
-  const fq = FLAT_QUESTIONS.find((f) => f.question.category === cat);
-  return fq ? fq.flatIndex : 0;
+function remainingMessage(count: number): string {
+  return count === 1 ? "You have 1 question left to answer." : `You have ${count} questions left to answer.`;
 }
 
 /* ── Component ────────────────────────────────────────────── */
@@ -126,7 +132,7 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
 
   const [wizardState, setWizardState] = useState<WizardState>(() => {
     // Check if all are answered
-    if (answers.size >= activeQuestions.length) return "all_complete";
+    if (missingQuestionIds(mode, answers).length === 0) return "all_complete";
     return "answering";
   });
 
@@ -145,12 +151,12 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
 
   // Category progress
   const categoryProgress = useMemo(
-    () => computeCategoryProgress(answers),
-    [answers],
+    () => computeCategoryProgress(categoriesFor(mode), answers),
+    [mode, answers],
   );
 
   // Overall progress
-  const totalAnswered = answers.size;
+  const totalAnswered = activeQuestions.filter((f) => answers.has(f.question.id)).length;
   const totalQuestions = activeQuestions.length;
   const percentage =
     totalQuestions > 0
@@ -169,6 +175,13 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
 
   // Is current question the last overall?
   const isLastOverall = currentIndex >= activeQuestions.length - 1;
+
+  // Questions left besides the current one. The sidebar lets people skip ahead,
+  // so reaching the last question does not mean everything is answered.
+  const otherMissing = useMemo(
+    () => missingQuestionIds(mode, answers).filter((id) => id !== currentQuestion.id),
+    [mode, answers, currentQuestion.id],
+  );
 
   // Current answer value
   const currentAnswer = answers.get(currentQuestion.id) ?? null;
@@ -196,7 +209,8 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
           if (savedLabelTimeoutRef.current) clearTimeout(savedLabelTimeoutRef.current);
           savedLabelTimeoutRef.current = setTimeout(() => setJustSaved(false), 2000);
         }
-      } catch {("Network error. Your answer will be saved when you continue.");
+      } catch {
+        setSaveError("Network error. Your answer will be saved when you continue.");
       } finally {
         setIsSaving(false);
       }
@@ -235,6 +249,15 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
 
   /* ── Navigation ────────────────────────────────────────── */
 
+  /** Index within the active questions: friendships skip a category. */
+  const goToQuestion = useCallback(
+    (questionId: string) => {
+      const index = activeQuestions.findIndex((f) => f.question.id === questionId);
+      if (index >= 0) setCurrentIndex(index);
+    },
+    [activeQuestions],
+  );
+
   const saveCurrentAndNavigate = useCallback(
     async (direction: "next" | "prev") => {
       const qId = currentQuestion.id;
@@ -250,8 +273,21 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
       }
 
       if (direction === "next") {
+        // Nothing left to answer, wherever we are
+        if (otherMissing.length === 0) {
+          setWizardState("all_complete");
+          return;
+        }
+
+        // End of the list with skipped questions: go back to the first one
+        if (isLastOverall) {
+          goToQuestion(otherMissing[0]);
+          setSaveError(remainingMessage(otherMissing.length));
+          return;
+        }
+
         // Check if we're completing a category
-        if (isLastInCategory && !isLastOverall) {
+        if (isLastInCategory) {
           setWizardState("category_complete");
           // Auto-advance after 2 seconds
           categoryAdvanceTimeoutRef.current = setTimeout(() => {
@@ -261,18 +297,12 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
           return;
         }
 
-        // Last question overall
-        if (isLastOverall) {
-          setWizardState("all_complete");
-          return;
-        }
-
         setCurrentIndex((prev) => prev + 1);
       } else {
         setCurrentIndex((prev) => Math.max(0, prev - 1));
       }
     },
-    [currentQuestion.id, answers, doSave, isLastInCategory, isLastOverall],
+    [currentQuestion.id, answers, doSave, goToQuestion, isLastInCategory, isLastOverall, otherMissing],
   );
 
   /* ── Category sidebar click ────────────────────────────── */
@@ -280,7 +310,6 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
   const handleSelectCategory = useCallback(
     (cat: AssessmentCategory) => {
       if (categoryAdvanceTimeoutRef.current) { clearTimeout(categoryAdvanceTimeoutRef.current); categoryAdvanceTimeoutRef.current = null; }
-      const catStart = findCategoryStartFlatIndex(cat);
       const unansweredOffset = findFirstUnansweredInCategory(cat, answers);
       const qs = getQuestionsByCategory(cat);
       // Find the flat index of this specific question
@@ -298,11 +327,11 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
           }
           doSave(currentQuestion.id, currentAnswer);
         }
-        setCurrentIndex(targetFlat.flatIndex);
+        goToQuestion(targetFlat.question.id);
         setWizardState("answering");
       }
     },
-    [answers, currentQuestion.id, doSave],
+    [activeQuestions, answers, currentQuestion.id, doSave, goToQuestion],
   );
 
   /* ── Completion effect ─────────────────────────────────── */
@@ -317,6 +346,17 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
         setIsComputing(true);
         try {
           const completionResult = await completeSession(session.id);
+          const missing = completionResult.missingQuestionIds;
+          if (missing?.length) {
+            // Answers that never reached the server: ask for them again.
+            completionStartedRef.current = false;
+            setAnswers((prev) => new Map([...prev].filter(([id]) => !missing.includes(id))));
+            goToQuestion(missing[0]);
+            setSaveError(remainingMessage(missing.length));
+            setIsComputing(false);
+            setWizardState("answering");
+            return;
+          }
           if (!completionResult.success) {
             console.error("Failed to complete assessment:", completionResult.error);
             router.push("/dashboard/blueprint");
@@ -326,7 +366,7 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
           // Auto-compute results immediately after marking complete
           const computeResult = await computeResults(session.id);
           if (computeResult.success) {
-            trackEvent("assessment_completed", { score: computeResult.results?.overallScore ?? 0, categories_completed: CATEGORY_ORDER.length });
+            trackEvent("assessment_completed", { score: computeResult.results?.overallScore ?? 0, categories_completed: categoriesFor(mode).length });
             if (inviteCode) {
               const acceptResult = await acceptInvite(inviteCode);
               if (acceptResult.success && acceptResult.pairingId) {
@@ -352,7 +392,7 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
       };
       finish();
     }
-  }, [wizardState, session.id, inviteCode, router]);
+  }, [wizardState, session.id, inviteCode, router, goToQuestion, mode]);
 
   /* ── Keyboard navigation ───────────────────────────────── */
 
@@ -456,7 +496,7 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
           </h1>
           <p className="text-[16px] text-solid-text-secondary max-w-md">
             You&apos;ve answered all {totalQuestions} questions across{" "}
-            {CATEGORY_ORDER.length} dimensions.
+            {categoriesFor(mode).length} dimensions.
           </p>
           {isComputing && (
             <p className="text-[14px] text-solid-text-tertiary mt-3 animate-pulse">
@@ -539,8 +579,10 @@ export function BlueprintWizard({ session, initialAnswers, inviteCode, mode = se
               >
                 {isSaving
                   ? "Saving…"
-                  : isLastOverall
+                  : otherMissing.length === 0
                     ? "See Your Results"
+                    : isLastOverall
+                    ? "Go to unanswered questions →"
                     : isLastInCategory
                       ? `Complete ${CATEGORY_LABELS[currentQuestion.category]} →`
                       : "Next →"}

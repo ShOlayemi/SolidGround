@@ -212,6 +212,8 @@ export interface AssessmentProgress {
 export interface AssessmentActionResult {
   success: boolean;
   error?: string;
+  /** Set when completion is refused because questions are unanswered. */
+  missingQuestionIds?: string[];
 }
 
 // ── Pairing Types ────────────────────────────────────────────
@@ -224,13 +226,15 @@ export interface CategoryAlignment {
   inviterScore: number;
   inviteeScore: number;
   alignment: number; // 0–100
-  sharedStrengths: string[]; // question IDs where both ≥ 75
-  divergentAreas: string[]; // question IDs where diff ≥ 40
+  sharedStrengths: string[]; // question IDs both people agree on
+  divergentAreas: string[]; // question IDs where answers are far apart
 }
 
 export interface AlignmentResults {
-  overallAlignment: number; // 0–100
+  overallAlignment: number | null; // 0–100; null when there are too few shared answers
   categoryAlignments: CategoryAlignment[];
+  version?: number; // absent on matches made before version 2
+  coverage?: number; // % of questions answered by both people
   createdAt: string;
 }
 

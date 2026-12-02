@@ -4,7 +4,7 @@ import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { auditLog } from "@/lib/audit";
 import { usersAreBlocked } from "@/lib/pairings/blocked";
 import { createNotification } from "@/lib/notifications/actions";
-import { computeAlignment, generateComparisonReport } from "@/lib/pairings/alignment";
+import { computeMatch, findMatchSession, saveMatchReport } from "@/lib/pairings/match";
 import type { BlueprintResults } from "@/lib/scoring/types";
 import type { RelationshipType } from "@/types";
 
@@ -16,10 +16,10 @@ async function auth() {
   const { data: { user } } = await supabase.auth.getUser();
   return user ? { supabase, userId: user.id } : null;
 }
-async function latestResults(client: Awaited<ReturnType<typeof createServiceClient>>, userId: string) {
-  const { data: session } = await client.from("assessment_sessions").select("id").eq("user_id", userId).eq("status", "completed").order("completed_at", { ascending: false }).limit(1).maybeSingle();
-  if (!session) return null;
-  const { data } = await client.from("blueprint_results").select("session_id,user_id,category_results,overall_score,overall_confidence,created_at,updated_at").eq("session_id", session.id).eq("user_id", userId).maybeSingle();
+async function latestResults(client: Awaited<ReturnType<typeof createServiceClient>>, userId: string, mode: RelationshipType) {
+  const sessionId = await findMatchSession(client, mode, userId);
+  if (!sessionId) return null;
+  const { data } = await client.from("blueprint_results").select("session_id,user_id,category_results,overall_score,overall_confidence,created_at,updated_at").eq("session_id", sessionId).eq("user_id", userId).maybeSingle();
   if (!data) return null;
   return { sessionId: data.session_id, userId: data.user_id, categoryResults: data.category_results, overallScore: data.overall_score, overallConfidence: data.overall_confidence, completedAt: data.updated_at ?? data.created_at } as BlueprintResults;
 }
@@ -110,30 +110,35 @@ export async function respondToConnectionRequest(requestId: string, accept: bool
     return { success: false, error: "Could not update request." };
   }
   if (isBlocked) return { success: false, error: "This request is no longer available." };
-  const status = accept ? "accepted" : "declined"; const { error } = await service.from("connection_requests").update({ status }).eq("id", requestId); if (error) return { success: false, error: error.message };
-  if (!accept) return { success: true };
-  const relationshipType: RelationshipType = (req.relationship_type === "platonic" ? "platonic" : "romantic");
-  const [fromResults, toResults] = await Promise.all([latestResults(service, req.from_user_id), latestResults(service, req.to_user_id)]); if (!fromResults || !toResults) return { success: false, error: "Both users must have completed their Blueprint." };
-  const alignmentResults = computeAlignment(fromResults, toResults);
-  const { data: pairing, error: pairingError } = await service.from("pairings").insert({ invite_code: crypto.randomUUID(), inviter_user_id: req.from_user_id, inviter_session_id: fromResults.sessionId, invitee_user_id: req.to_user_id, invitee_session_id: toResults.sessionId, status: "completed", relationship_type: relationshipType, alignment_results: alignmentResults }).select("id").single();
+  if (!accept) {
+    const { error } = await service.from("connection_requests").update({ status: "declined" }).eq("id", requestId);
+    return error ? { success: false, error: error.message } : { success: true };
+  }
+
+  // Everything that can fail runs before the request is marked accepted, so a
+  // failure never leaves an accepted request without a pairing.
+  const relationshipType: RelationshipType = req.relationship_type === "platonic" ? "platonic" : "romantic";
+  let fromResults, toResults, match;
+  try {
+    [fromResults, toResults] = await Promise.all([latestResults(service, req.from_user_id, relationshipType), latestResults(service, req.to_user_id, relationshipType)]);
+    if (!fromResults || !toResults) return { success: false, error: "Both users must have completed their Blueprint." };
+    match = await computeMatch(
+      service,
+      relationshipType,
+      { userId: req.from_user_id, sessionId: fromResults.sessionId, results: fromResults },
+      { userId: req.to_user_id, sessionId: toResults.sessionId, results: toResults },
+    );
+  } catch (err) {
+    console.error("[connections] Match error:", err);
+    return { success: false, error: "Could not update request." };
+  }
+  const { error } = await service.from("connection_requests").update({ status: "accepted" }).eq("id", requestId);
+  if (error) return { success: false, error: error.message };
+  const { data: pairing, error: pairingError } = await service.from("pairings").insert({ invite_code: crypto.randomUUID(), inviter_user_id: req.from_user_id, inviter_session_id: fromResults.sessionId, invitee_user_id: req.to_user_id, invitee_session_id: toResults.sessionId, status: "completed", relationship_type: relationshipType, alignment_results: match.alignment }).select("id").single();
   if (pairingError || !pairing) return { success: false, error: pairingError?.message ?? "Failed to create pairing." };
 
-  // Generate the report after pairing creation; a report failure must not undo acceptance.
-  try {
-    const report = generateComparisonReport(pairing.id, fromResults, toResults);
-    await service.from("comparison_reports").upsert({
-      pairing_id: pairing.id,
-      overall_compatibility: report.overallCompatibility,
-      category_comparisons: report.categoryComparisons,
-      shared_strengths: report.sharedStrengths,
-      potential_conflicts: report.potentialConflicts,
-      conversation_guides: report.conversationGuides,
-      growth_opportunities: report.growthOpportunities,
-      deal_breaker_intersections: report.dealBreakerIntersections,
-    }, { onConflict: "pairing_id" });
-  } catch (error) {
-    console.error("Failed to save comparison report:", error);
-  }
+  // Best-effort: a report failure must not undo acceptance.
+  await saveMatchReport(service, pairing.id, match);
 
   await auditLog(a.supabase, a.userId, "connection.accept", "pairings", pairing.id, { request_id: requestId });
   await createNotification(req.from_user_id, "connection_accepted", "Connection accepted", "Your connection request was accepted. Your Alignment Match is ready.", { pairing_id: pairing.id, href: `/dashboard/pairings/${pairing.id}` });

@@ -105,7 +105,12 @@ export default async function ResultsPage({ searchParams }: ResultsPageProps) {
     access.allowed ? getAIInsights(sessionId) : Promise.resolve({ success: false as const }),
   ]);
 
-  const pairings = pairingsResult.success ? (pairingsResult.pairings ?? []) : [];
+  // ResultsView is a client component and only checks that a match exists, so
+  // keep partners' category scores out of the browser payload.
+  const pairings = (pairingsResult.success ? (pairingsResult.pairings ?? []) : []).map((p) => ({
+    ...p,
+    alignment_results: p.alignment_results && { overallAlignment: null, categoryAlignments: [], createdAt: "" },
+  }));
   const insights: AIInsights | null =
     insightsResult.success && insightsResult.insights
       ? insightsResult.insights

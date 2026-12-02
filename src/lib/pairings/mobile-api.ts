@@ -35,9 +35,8 @@ import { createClient } from "@supabase/supabase-js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createServiceClient } from "@/lib/supabase/server";
 import { auditLog as writeAuditLog } from "@/lib/audit";
-import { generateComparisonReport } from "./alignment";
 import type { BlueprintResults } from "@/lib/scoring/types";
-import type { ComparisonReport, RelationshipType } from "@/types";
+import type { RelationshipType } from "@/types";
 
 /** CORS headers for browser (mobile web build) callers. */
 const CORS_HEADERS = {
@@ -126,65 +125,6 @@ export async function getSessionResults(
     overallConfidence: row.overall_confidence,
     completedAt: row.updated_at ?? row.created_at,
   };
-}
-
-/**
- * Resolve a user's most recent completed assessment session, falling back
- * to the pairing's pinned session (defensive — a pairing is created from a
- * completed session, so the fallback only matters if it was deleted or its
- * status changed). Mirrors actions.ts resolveLatestCompletedSession.
- */
-export async function resolveLatestCompletedSession(
-  supabase: SupabaseClient,
-  userId: string,
-  pinnedSessionId: string | null,
-): Promise<string | null> {
-  const { data: session } = await supabase
-    .from("assessment_sessions")
-    .select("id")
-    .eq("user_id", userId)
-    .eq("status", "completed")
-    .order("completed_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  return session?.id ?? pinnedSessionId;
-}
-
-/**
- * Generate a comparison report from both partners' BlueprintResults and
- * upsert it into comparison_reports (service client, onConflict pairing_id).
- * Returns the report so callers can echo it back to the mobile client.
- */
-export async function saveComparisonReport(
-  pairingId: string,
-  inviterResults: BlueprintResults,
-  inviteeResults: BlueprintResults,
-): Promise<{ ok: boolean; report?: ComparisonReport; error?: string }> {
-  try {
-    const report = generateComparisonReport(pairingId, inviterResults, inviteeResults);
-    const service = await createServiceClient();
-    const { error } = await service.from("comparison_reports").upsert(
-      {
-        pairing_id: pairingId,
-        overall_compatibility: report.overallCompatibility,
-        category_comparisons: report.categoryComparisons,
-        shared_strengths: report.sharedStrengths,
-        potential_conflicts: report.potentialConflicts,
-        conversation_guides: report.conversationGuides,
-        growth_opportunities: report.growthOpportunities,
-        deal_breaker_intersections: report.dealBreakerIntersections,
-      },
-      { onConflict: "pairing_id" },
-    );
-    if (error) {
-      console.error("[api/pairings] Comparison report upsert error:", error.message);
-      return { ok: false, error: "Failed to save comparison report." };
-    }
-    return { ok: true, report };
-  } catch (err) {
-    console.error("[api/pairings] Comparison report error:", err);
-    return { ok: false, error: "Failed to save comparison report." };
-  }
 }
 
 /**

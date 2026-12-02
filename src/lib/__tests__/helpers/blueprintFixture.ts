@@ -9,7 +9,9 @@ import type {
   CategoryResult,
 } from "@/lib/scoring/types";
 import type { AssessmentCategory } from "@/types";
-import { CATEGORY_LABELS, CATEGORY_ORDER } from "@/lib/assessment/questions";
+import { CATEGORY_LABELS, CATEGORY_ORDER, QUESTIONS, getQuestionById } from "@/lib/assessment/questions";
+import { getScoringConfig } from "@/lib/scoring/scoring-config";
+import { SKILL_QUESTIONS } from "@/lib/pairings/matching-config";
 
 export function makeCategoryResult(
   category: AssessmentCategory,
@@ -70,6 +72,43 @@ export function makeBlueprintWithDealBreaker(
     target.score = score;
   }
   return results;
+}
+
+/** questionId → answer; undefined means unanswered. */
+export type AnswerSet = Record<string, number | string | undefined>;
+
+const CHOICES: AnswerSet = {
+  money_01: "joint",
+  children_05: "two",
+  health_wellness_06: "moderate",
+  social_life_04: "balanced",
+};
+
+/** Answers to all 88 questions: neutral preferences, healthy skills, wants two children. */
+export function makeAnswers(overrides: AnswerSet = {}): AnswerSet {
+  const answers: AnswerSet = Object.fromEntries(
+    QUESTIONS.map((q) => [
+      q.id,
+      q.type !== "likert_5"
+        ? CHOICES[q.id]
+        : SKILL_QUESTIONS.has(q.id)
+          ? getScoringConfig(q.id)?.direction === "negative" ? 2 : 4
+          : 3,
+    ]),
+  );
+  return { ...answers, children_01: 4, children_04: 2, ...overrides };
+}
+
+/** The same answers as assessment_answers rows. */
+export function makeAnswerRows(sessionId: string, overrides: AnswerSet = {}) {
+  return Object.entries(makeAnswers(overrides))
+    .filter(([, answer]) => answer !== undefined)
+    .map(([question_id, answer]) => ({
+      session_id: sessionId,
+      question_id,
+      category: getQuestionById(question_id)?.category,
+      answer,
+    }));
 }
 
 /** All 12 category IDs. */

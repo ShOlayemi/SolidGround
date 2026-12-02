@@ -27,15 +27,13 @@
 //   500 { "error": "..." }  server failure (never a raw DB error)
 // ──────────────────────────────────────────────────────────────
 import { createServiceClient } from "@/lib/supabase/server";
-import { computeAlignment } from "@/lib/pairings/alignment";
+import { computeMatch, findMatchSession, saveMatchReport, NOT_ENOUGH_ANSWERS } from "@/lib/pairings/match";
 import {
   authenticateRequest,
   auditLog,
   getSessionResults,
   json,
   optionsResponse,
-  resolveLatestCompletedSession,
-  saveComparisonReport,
 } from "@/lib/pairings/mobile-api";
 import { pairingIsBlocked } from "@/lib/pairings/blocked";
 
@@ -53,6 +51,7 @@ type PairingRow = {
   inviter_session_id: string;
   invitee_session_id: string | null;
   status: string;
+  relationship_type: string | null;
 };
 
 /**
@@ -84,7 +83,7 @@ export async function POST(request: Request) {
   const service = await createServiceClient();
   const { data: pairing, error: readError } = await service
     .from("pairings")
-    .select("id, inviter_user_id, invitee_user_id, inviter_session_id, invitee_session_id, status")
+    .select("id, inviter_user_id, invitee_user_id, inviter_session_id, invitee_session_id, status, relationship_type")
     .eq("id", pairingId)
     .single();
   if (readError || !pairing) {
@@ -115,20 +114,17 @@ export async function POST(request: Request) {
     return json({ error: "This pairing has not been accepted yet." }, 400);
   }
 
-  // 5. Resolve each partner's most recent completed assessment session so
-  //    a retaken assessment is reflected; fall back to pinned sessions.
-  const inviterSessionId = await resolveLatestCompletedSession(
-    service,
-    p.inviter_user_id,
-    p.inviter_session_id,
-  );
-  const inviteeSessionId = await resolveLatestCompletedSession(
-    service,
-    p.invitee_user_id,
-    p.invitee_session_id,
-  );
-  if (!inviterSessionId || !inviteeSessionId) {
-    return json({ error: "Blueprint results are not available for both partners." }, 400);
+  // 5. Use each partner's newest assessment with enough answers so a retaken
+  //    one is reflected; fall back to pinned sessions.
+  const relationshipType = p.relationship_type === "platonic" ? "platonic" : "romantic";
+  let inviterSessionId: string;
+  let inviteeSessionId: string;
+  try {
+    inviterSessionId = (await findMatchSession(service, relationshipType, p.inviter_user_id)) ?? p.inviter_session_id;
+    inviteeSessionId = (await findMatchSession(service, relationshipType, p.invitee_user_id)) ?? p.invitee_session_id;
+  } catch (err) {
+    console.error("[api/pairings/refresh] Session error:", err);
+    return json({ error: "Failed to refresh comparison report." }, 500);
   }
 
   // 6. Fetch both partners' results via the service client (cross-user
@@ -139,30 +135,40 @@ export async function POST(request: Request) {
     return json({ error: "Blueprint results are not available for both partners." }, 400);
   }
 
-  // 7. Regenerate the report and upsert it.
-  const saved = await saveComparisonReport(p.id, inviterResults, inviteeResults);
-  if (!saved.ok || !saved.report) {
-    return json({ error: saved.error ?? "Failed to refresh comparison report." }, 500);
+  // 7. Recompute the match and upsert the report. The existing match is kept
+  //    when the new one cannot be scored.
+  let match;
+  try {
+    match = await computeMatch(
+      service,
+      relationshipType,
+      { userId: p.inviter_user_id, sessionId: inviterSessionId, results: inviterResults },
+      { userId: p.invitee_user_id, sessionId: inviteeSessionId, results: inviteeResults },
+    );
+  } catch (err) {
+    console.error("[api/pairings/refresh] Match error:", err);
+    return json({ error: "Failed to refresh comparison report." }, 500);
   }
+  if (!match.report) return json({ error: NOT_ENOUGH_ANSWERS }, 400);
+  const report = await saveMatchReport(service, p.id, match);
+  if (!report) return json({ error: "Failed to refresh comparison report." }, 500);
 
   // 8. Refresh the pairing's alignment_results to match.
-  const alignmentResults = computeAlignment(inviterResults, inviteeResults);
   const { error: alignmentError } = await service
     .from("pairings")
-    .update({ alignment_results: alignmentResults })
+    .update({ alignment_results: match.alignment })
     .eq("id", p.id);
   if (alignmentError) {
     console.error("[api/pairings/refresh] Alignment update error:", alignmentError.message);
-    // Non-fatal: the report itself is fresh; the pairing snapshot is
-    // best-effort and can be fixed by the next refresh.
+    return json({ error: "Failed to refresh comparison report." }, 500);
   }
 
   // 9. Audit (non-fatal).
   await auditLog(userId, "comparison_report.refresh", "comparison_reports", p.id, {
-    overall_compatibility: saved.report.overallCompatibility,
+    overall_compatibility: report.overallCompatibility,
   });
 
   // 10. Return the fresh report so the mobile client can render it without
   //    an extra read.
-  return json({ success: true, pairingId: p.id, report: saved.report }, 200);
+  return json({ success: true, pairingId: p.id, report }, 200);
 }

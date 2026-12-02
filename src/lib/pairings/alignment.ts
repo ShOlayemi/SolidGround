@@ -1,41 +1,244 @@
 // ──────────────────────────────────────────────────────────────
-// SolidGround AI — Pairwise Alignment Computation
+// SolidGround AI — Pairwise Alignment Match (version 2)
 // ──────────────────────────────────────────────────────────────
-// Computes alignment between two Compatibility Blueprints.
+// Compares two people's answers question by question; see README.md.
 // Pure data transformation — no database calls, no side effects.
+//
+// Nothing here may reveal which person gave which answer: both partners read
+// the whole result.
 // ──────────────────────────────────────────────────────────────
 
-import type { BlueprintResults, CategoryResult } from "@/lib/scoring/types";
+import type { BlueprintResults } from "@/lib/scoring/types";
 import type {
   AlignmentResults,
+  AssessmentCategory,
+  AssessmentQuestion,
   CategoryAlignment,
+  ComparisonReport,
   ConflictItem,
   ConversationGuide,
-  GrowthOpportunity,
   DealBreakerIntersection,
-  ComparisonReport,
+  GrowthOpportunity,
+  RelationshipType,
 } from "@/types";
-import { CATEGORY_ORDER, CATEGORY_LABELS } from "@/lib/assessment/questions";
-import type { AssessmentCategory } from "@/types";
+import {
+  CATEGORY_LABELS,
+  CATEGORY_ORDER,
+  getQuestionById,
+  getQuestionsByCategory,
+} from "@/lib/assessment/questions";
+import { getScoringConfig } from "@/lib/scoring/scoring-config";
+import { scoreQuestion } from "@/lib/scoring/engine";
 import { DEFAULT_WEIGHTS } from "@/lib/scoring/weights";
+import { relationshipLabel } from "@/lib/mode";
+import {
+  CHILDREN_CONFLICT_CATEGORY_CAP,
+  CHOICE_POSITIONS,
+  CONCERN_CAP,
+  CONFLICT_CAP,
+  DISCUSS_BELOW,
+  MATCH_VERSION,
+  MIN_COVERAGE,
+  OPENNESS_QUESTIONS,
+  SKILL_QUESTIONS,
+} from "./matching-config";
 
-// ── Helpers ───────────────────────────────────────────────────
+/** questionId → raw answer. */
+export type Answers = ReadonlyMap<string, unknown>;
 
-/** Build a lookup map from category -> CategoryResult. */
-function buildCategoryMap(
-  results: BlueprintResults,
-): Map<string, CategoryResult> {
-  const map = new Map<string, CategoryResult>();
-  for (const cr of results.categoryResults) {
-    map.set(cr.category, cr);
-  }
-  return map;
+export interface MatchSide {
+  results: BlueprintResults;
+  answers: Answers;
 }
 
-// ── Conflict Type Classification ──────────────────────────────
+export interface Match {
+  alignment: AlignmentResults;
+  /** null when there are too few shared answers to score. */
+  report: Omit<ComparisonReport, "pairingId"> | null;
+}
+
+// ── Reading answers ───────────────────────────────────────────
+
+/** A usable answer, or undefined when missing or not valid for the question. */
+function validAnswer(question: AssessmentQuestion, answers: Answers): number | string | undefined {
+  const answer = answers.get(question.id);
+  if (question.type === "likert_5") {
+    return typeof answer === "number" && Number.isInteger(answer) && answer >= 1 && answer <= 5
+      ? answer
+      : undefined;
+  }
+  return typeof answer === "string" && question.options?.some((o) => o.value === answer)
+    ? answer
+    : undefined;
+}
+
+/** A valid 1–5 answer by question id. */
+function likert(answers: Answers, questionId: string): number | undefined {
+  const question = getQuestionById(questionId);
+  const answer = question && validAnswer(question, answers);
+  return typeof answer === "number" ? answer : undefined;
+}
+
+/** How healthy a skill answer is, 0–100. */
+function skillHealth(questionId: string, answer: number): number {
+  const config = getScoringConfig(questionId);
+  return config ? scoreQuestion(config, answer) : 50;
+}
+
+type ChildrenWish = "yes" | "no" | "undecided";
+
+function childrenWish(answers: Answers): ChildrenWish | undefined {
+  const question = getQuestionById("children_05");
+  const answer = question && validAnswer(question, answers);
+  if (answer === undefined) return undefined;
+  return answer === "none" ? "no" : answer === "undecided" ? "undecided" : "yes";
+}
+
+/** Whether one person answered enough of the scored questions to be matched. */
+export function hasEnoughAnswers(mode: RelationshipType, answers: Answers): boolean {
+  const questions = CATEGORY_ORDER.filter((c) => mode !== "platonic" || c !== "children")
+    .flatMap(getQuestionsByCategory)
+    .filter((q) => !OPENNESS_QUESTIONS.has(q.id));
+  const answered = questions.filter((q) => validAnswer(q, answers) !== undefined).length;
+  return 100 * answered >= MIN_COVERAGE * questions.length;
+}
+
+// ── Comparing answers ─────────────────────────────────────────
+
+const CHILDREN_COUNT: Record<string, number> = { one: 1, two: 2, three_plus: 3 };
+
+/** How well two valid answers fit together, 0–100. */
+function compareAnswers(questionId: string, a: number | string, b: number | string): number {
+  if (typeof a === "number" && typeof b === "number") {
+    return SKILL_QUESTIONS.has(questionId)
+      ? (skillHealth(questionId, a) + skillHealth(questionId, b)) / 2
+      : 100 - 25 * Math.abs(a - b);
+  }
+  if (a === b) return 100;
+  if (questionId === "children_05") {
+    if (a === "undecided" || b === "undecided") return 50;
+    if (a === "none" || b === "none") return 0;
+    return 100 - 25 * Math.abs(CHILDREN_COUNT[a] - CHILDREN_COUNT[b]);
+  }
+  const positions = CHOICE_POSITIONS[questionId];
+  return positions ? 100 * (1 - Math.abs(positions[a] - positions[b])) : 50;
+}
+
+interface CategoryComparison {
+  /** Exact score, or null when fewer than half the questions can be compared. */
+  score: number | null;
+  compared: number;
+  total: number;
+  sharedStrengths: string[];
+  divergentAreas: string[];
+}
+
+function compareCategory(category: AssessmentCategory, a: Answers, b: Answers): CategoryComparison {
+  const questions = getQuestionsByCategory(category).filter((q) => !OPENNESS_QUESTIONS.has(q.id));
+  const sharedStrengths: string[] = [];
+  const divergentAreas: string[] = [];
+  let sum = 0;
+  let compared = 0;
+
+  for (const question of questions) {
+    const answerA = validAnswer(question, a);
+    const answerB = validAnswer(question, b);
+    if (answerA === undefined || answerB === undefined) continue;
+
+    const score = compareAnswers(question.id, answerA, answerB);
+    sum += score;
+    compared++;
+
+    if (SKILL_QUESTIONS.has(question.id)) {
+      // Listing a weak or negatively worded skill would misread as a strength
+      // or point at one person, so only shared positive skills are listed.
+      if (Number(answerA) >= 4 && Number(answerB) >= 4 && skillHealth(question.id, 5) === 100) {
+        sharedStrengths.push(question.id);
+      }
+    } else if (score <= 25) {
+      divergentAreas.push(question.id);
+    } else if (typeof answerA === "number" && typeof answerB === "number" && answerA >= 4 && answerB >= 4) {
+      sharedStrengths.push(question.id);
+    }
+  }
+
+  return {
+    score: compared > 0 && compared * 2 >= questions.length ? sum / compared : null,
+    compared,
+    total: questions.length,
+    sharedStrengths,
+    divergentAreas,
+  };
+}
+
+// ── Rules that look at specific answers ───────────────────────
+
+interface Topic {
+  categoryId: AssessmentCategory;
+  /** Highest overall score allowed, when this limits it. */
+  cap?: number;
+  description: string;
+}
+
+function findTopics(
+  mode: RelationshipType,
+  a: Answers,
+  b: Answers,
+  scores: ReadonlyMap<AssessmentCategory, number | null>,
+): Topic[] {
+  const topics: Topic[] = [];
+
+  const wishA = childrenWish(a);
+  const wishB = childrenWish(b);
+  if (mode === "romantic" && wishA && wishB && wishA !== wishB) {
+    const wanting = wishA === "yes" ? a : b;
+    const comfortable = likert(wanting, "children_04");
+    const opposite = wishA !== "undecided" && wishB !== "undecided";
+    topics.push(
+      opposite && comfortable !== undefined && comfortable <= 3
+        ? { categoryId: "children", cap: CONFLICT_CAP, description: "You want different things when it comes to having children." }
+        : { categoryId: "children", description: "Talk about whether you both want children." },
+    );
+  }
+
+  const coreScore = scores.get("core_values");
+  const requiresSharedValues = [a, b].some((x) => (likert(x, "core_values_02") ?? 0) >= 4);
+  if (coreScore != null && coreScore < DISCUSS_BELOW && requiresSharedValues) {
+    topics.push({
+      categoryId: "core_values",
+      cap: CONCERN_CAP,
+      description: "Your core values differ a lot, and sharing values matters to at least one of you.",
+    });
+  } else {
+    const faithA = likert(a, "core_values_03");
+    const faithB = likert(b, "core_values_03");
+    if (faithA !== undefined && faithB !== undefined && Math.abs(faithA - faithB) >= 3) {
+      topics.push({ categoryId: "core_values", description: "Talk about how much shared faith or spirituality matters to each of you." });
+    }
+  }
+
+  const conflictScore = scores.get("conflict_resolution");
+  if (conflictScore != null && conflictScore < 40) {
+    topics.push({
+      categoryId: "conflict_resolution",
+      cap: CONCERN_CAP,
+      description: "Handling disagreements may need work before this feels easy.",
+    });
+  }
+
+  const familyFirst = (x: Answers, y: Answers) =>
+    (likert(x, "family_04") ?? 0) >= 4 && (likert(y, "family_04") ?? 5) <= 2 && (likert(y, "family_07") ?? 0) >= 4;
+  if (familyFirst(a, b) || familyFirst(b, a)) {
+    topics.push({ categoryId: "family", description: "Talk about how you balance your own household and wider family." });
+  }
+
+  return topics;
+}
+
+// ── Report sections ───────────────────────────────────────────
 
 /** Map category IDs to their conflict type classification. */
-const CONFLICT_TYPE_MAP: Record<string, ConflictItem["type"]> = {
+const CONFLICT_TYPE_MAP: Record<AssessmentCategory, ConflictItem["type"]> = {
   core_values: "value_clash",
   conflict_resolution: "value_clash",
   lifestyle: "lifestyle_gap",
@@ -50,17 +253,166 @@ const CONFLICT_TYPE_MAP: Record<string, ConflictItem["type"]> = {
   personal_growth: "vision_difference",
 };
 
-function classifyConflictType(categoryId: string): ConflictItem["type"] {
-  return CONFLICT_TYPE_MAP[categoryId] ?? "vision_difference";
-}
+/** Required by the stored shape; must not describe either person's answers. */
+const NEUTRAL_STANCE = "Worth discussing together.";
 
-function classifySeverity(diff: number): ConflictItem["severity"] {
-  if (diff >= 50) return "high";
-  if (diff >= 30) return "medium";
+function conflictSeverity(score: number, cap?: number): ConflictItem["severity"] {
+  if (cap === CONFLICT_CAP || score < 25) return "high";
+  if (cap !== undefined || score < 40) return "medium";
   return "low";
 }
 
-// ── Prompt Bank for Conversation Guides ───────────────────────
+/** At most one item per category, so Journey gets one topic per category. */
+function buildConflicts(
+  scores: ReadonlyMap<AssessmentCategory, number | null>,
+  topics: Topic[],
+): ConflictItem[] {
+  const conflicts: ConflictItem[] = [];
+  for (const categoryId of CATEGORY_ORDER) {
+    const score = scores.get(categoryId) ?? null;
+    const topic = topics.find((t) => t.categoryId === categoryId);
+    if (!topic && (score === null || score >= DISCUSS_BELOW)) continue;
+
+    const categoryName = CATEGORY_LABELS[categoryId];
+    conflicts.push({
+      categoryId,
+      categoryName,
+      severity: conflictSeverity(score ?? 100, topic?.cap),
+      type: CONFLICT_TYPE_MAP[categoryId],
+      description:
+        topic?.description ??
+        (categoryId === "conflict_resolution"
+          ? "Handling disagreements is worth working on together."
+          : `You see ${categoryName.toLowerCase()} differently in several ways.`),
+      inviterStance: NEUTRAL_STANCE,
+      inviteeStance: NEUTRAL_STANCE,
+    });
+  }
+  return conflicts;
+}
+
+/** Categories with enough skill questions to say something about growth. */
+const GROWTH_CATEGORIES: AssessmentCategory[] = ["communication", "conflict_resolution"];
+
+/** Average skill health for one person, or null with fewer than 2 answers. */
+function averageSkill(category: AssessmentCategory, answers: Answers): number | null {
+  const values = getQuestionsByCategory(category)
+    .filter((q) => SKILL_QUESTIONS.has(q.id))
+    .map((q) => ({ id: q.id, answer: likert(answers, q.id) }))
+    .flatMap(({ id, answer }) => (answer === undefined ? [] : [skillHealth(id, answer)]));
+  return values.length >= 2 ? values.reduce((sum, v) => sum + v, 0) / values.length : null;
+}
+
+function findGrowthOpportunities(mode: RelationshipType, inviter: MatchSide, invitee: MatchSide): GrowthOpportunity[] {
+  const opportunities: GrowthOpportunity[] = [];
+  for (const categoryId of GROWTH_CATEGORIES) {
+    const a = averageSkill(categoryId, inviter.answers);
+    const b = averageSkill(categoryId, invitee.answers);
+    if (a === null || b === null) continue;
+
+    const shared = a <= 40 && b <= 40;
+    const complementary = Math.max(a, b) >= 70 && Math.min(a, b) <= 40;
+    if (!shared && !complementary) continue;
+
+    const categoryName = CATEGORY_LABELS[categoryId];
+    opportunities.push({
+      categoryId,
+      categoryName,
+      type: shared ? "shared" : "complementary",
+      description: shared
+        ? `You both have room to grow in ${categoryName.toLowerCase()}. Working on this together can strengthen your ${relationshipLabel(mode)}.`
+        : `You bring different strengths to ${categoryName.toLowerCase()}. One of you can support the other's growth in this area.`,
+      inviterScore: categoryScore(inviter.results, categoryId),
+      inviteeScore: categoryScore(invitee.results, categoryId),
+    });
+  }
+  return opportunities;
+}
+
+function categoryScore(results: BlueprintResults, categoryId: string): number {
+  return results.categoryResults.find((c) => c.category === categoryId)?.score ?? 0;
+}
+
+// ── Match ─────────────────────────────────────────────────────
+
+/** Compare two people. Deterministic: same input, same output. */
+export function buildMatch(mode: RelationshipType, inviter: MatchSide, invitee: MatchSide): Match {
+  const categories = CATEGORY_ORDER.filter((c) => mode !== "platonic" || c !== "children");
+  const comparisons = new Map(categories.map((c) => [c, compareCategory(c, inviter.answers, invitee.answers)]));
+
+  const scores = new Map<AssessmentCategory, number | null>();
+  let compared = 0;
+  let total = 0;
+  for (const [category, comparison] of comparisons) {
+    scores.set(category, comparison.score);
+    compared += comparison.compared;
+    total += comparison.total;
+  }
+
+  const topics = findTopics(mode, inviter.answers, invitee.answers, scores);
+  const children = scores.get("children");
+  if (children != null && topics.some((t) => t.categoryId === "children" && t.cap !== undefined)) {
+    scores.set("children", Math.min(children, CHILDREN_CONFLICT_CATEGORY_CAP));
+  }
+
+  // A category without enough shared answers is left out, not counted as neutral.
+  const categoryAlignments: CategoryAlignment[] = [];
+  let weightedSum = 0;
+  let totalWeight = 0;
+  for (const [categoryId, comparison] of comparisons) {
+    const score = scores.get(categoryId);
+    if (score == null) continue;
+    const weight = DEFAULT_WEIGHTS[categoryId] ?? 1;
+    weightedSum += score * weight;
+    totalWeight += weight;
+    categoryAlignments.push({
+      categoryId,
+      categoryName: CATEGORY_LABELS[categoryId],
+      // Kept for the shipped mobile app; not used in the score or shown on web.
+      inviterScore: categoryScore(inviter.results, categoryId),
+      inviteeScore: categoryScore(invitee.results, categoryId),
+      alignment: Math.round(score),
+      sharedStrengths: comparison.sharedStrengths,
+      divergentAreas: comparison.divergentAreas,
+    });
+  }
+
+  const exactCoverage = total > 0 ? (100 * compared) / total : 0;
+  const base = { coverage: Math.floor(exactCoverage), version: MATCH_VERSION, createdAt: new Date().toISOString() };
+  if (exactCoverage < MIN_COVERAGE || totalWeight === 0) {
+    return { alignment: { ...base, overallAlignment: null, categoryAlignments: [] }, report: null };
+  }
+
+  const limits = topics.filter((t) => t.cap !== undefined);
+  const cap = Math.min(100, ...limits.map((t) => t.cap ?? 100));
+  const overallAlignment = Math.min(cap, Math.round(weightedSum / totalWeight));
+  const potentialConflicts = buildConflicts(scores, topics);
+  const dealBreakerIntersections: DealBreakerIntersection[] = limits.map((t) => ({
+    categoryId: t.categoryId,
+    categoryName: CATEGORY_LABELS[t.categoryId],
+    // A conflict belongs to the pair; never say which person it comes from.
+    inviterTriggered: true,
+    inviteeTriggered: true,
+    bothTriggered: true,
+  }));
+
+  return {
+    alignment: { ...base, overallAlignment, categoryAlignments },
+    report: {
+      overallCompatibility: overallAlignment,
+      categoryComparisons: categoryAlignments,
+      sharedStrengths: categoryAlignments
+        .filter((c) => c.alignment >= 75 && c.sharedStrengths.length > 0)
+        .map((c) => ({ categoryId: c.categoryId, categoryName: c.categoryName, questionIds: c.sharedStrengths })),
+      potentialConflicts,
+      conversationGuides: generateConversationGuides(potentialConflicts),
+      growthOpportunities: findGrowthOpportunities(mode, inviter, invitee),
+      dealBreakerIntersections,
+    },
+  };
+}
+
+// ── Conversation guides ───────────────────────────────────────
 
 type PromptBank = Record<string, string[]>;
 
@@ -172,177 +524,6 @@ const FALLBACK_PROMPTS: string[] = [
   "How can your partner best support you in this aspect of your relationship?",
 ];
 
-// ── Category-level shared strengths (above question-level) ────
-
-/**
- * Identify categories where both partners score ≥ 75 as shared strengths.
- * This is distinct from the per-question shared strengths in computeAlignment.
- */
-function findSharedStrengths(
-  inviterMap: Map<string, CategoryResult>,
-  inviteeMap: Map<string, CategoryResult>,
-): { categoryId: string; categoryName: string; questionIds: string[] }[] {
-  const strengths: { categoryId: string; categoryName: string; questionIds: string[] }[] = [];
-
-  for (const catId of CATEGORY_ORDER) {
-    const inviterCat = inviterMap.get(catId);
-    const inviteeCat = inviteeMap.get(catId);
-
-    const inviterScore = inviterCat?.score ?? 0;
-    const inviteeScore = inviteeCat?.score ?? 0;
-
-    if (inviterScore >= 75 && inviteeScore >= 75) {
-      // Collect question IDs where both scored ≥ 75
-      const inviterQS = inviterCat?.questionScores ?? {};
-      const inviteeQS = inviteeCat?.questionScores ?? {};
-      const allQIds = new Set([...Object.keys(inviterQS), ...Object.keys(inviteeQS)]);
-
-      const sharedQIds: string[] = [];
-      for (const qId of allQIds) {
-        if ((inviterQS[qId] ?? 0) >= 75 && (inviteeQS[qId] ?? 0) >= 75) {
-          sharedQIds.push(qId);
-        }
-      }
-
-      strengths.push({
-        categoryId: catId,
-        categoryName: CATEGORY_LABELS[catId as AssessmentCategory] ?? catId,
-        questionIds: sharedQIds,
-      });
-    }
-  }
-
-  return strengths;
-}
-
-// ── computeAlignment (existing, unchanged signature) ──────────
-
-/**
- * Compute pairwise alignment between two users' BlueprintResults.
- *
- * For each of the 12 categories:
- * - alignment = 100 - |inviterScore - inviteeScore|  (0–100)
- * - shared strengths = question IDs where BOTH scores ≥ 75
- * - divergent areas = question IDs where one score ≥ 75 AND the other ≤ 35
- *
- * Overall alignment = weighted average of category alignments using DEFAULT_WEIGHTS.
- */
-export function computeAlignment(
-  inviterResults: BlueprintResults,
-  inviteeResults: BlueprintResults,
-): AlignmentResults {
-  const inviterMap = buildCategoryMap(inviterResults);
-  const inviteeMap = buildCategoryMap(inviteeResults);
-
-  const categoryAlignments: CategoryAlignment[] = [];
-
-  for (const catId of CATEGORY_ORDER) {
-    const inviterCat = inviterMap.get(catId);
-    const inviteeCat = inviteeMap.get(catId);
-
-    const inviterScore = inviterCat?.score ?? 0;
-    const inviteeScore = inviteeCat?.score ?? 0;
-    const alignment = Math.max(0, 100 - Math.abs(inviterScore - inviteeScore));
-
-    // Shared strengths: both ≥ 75 on the same question
-    const sharedStrengths: string[] = [];
-    // Divergent: one ≥ 75, the other ≤ 35
-    const divergentAreas: string[] = [];
-
-    const inviterQS = inviterCat?.questionScores ?? {};
-    const inviteeQS = inviteeCat?.questionScores ?? {};
-
-    // Collect all question IDs from both maps
-    const allQuestionIds = new Set([
-      ...Object.keys(inviterQS),
-      ...Object.keys(inviteeQS),
-    ]);
-
-    for (const qId of allQuestionIds) {
-      const s1 = inviterQS[qId] ?? 0;
-      const s2 = inviteeQS[qId] ?? 0;
-
-      if (s1 >= 75 && s2 >= 75) {
-        sharedStrengths.push(qId);
-      } else if (
-        (s1 >= 75 && s2 <= 35) ||
-        (s2 >= 75 && s1 <= 35)
-      ) {
-        divergentAreas.push(qId);
-      }
-    }
-
-    categoryAlignments.push({
-      categoryId: catId,
-      categoryName: CATEGORY_LABELS[catId as AssessmentCategory] ?? catId,
-      inviterScore,
-      inviteeScore,
-      alignment,
-      sharedStrengths,
-      divergentAreas,
-    });
-  }
-
-  // Weighted overall alignment
-  let totalWeight = 0;
-  let weightedSum = 0;
-
-  for (const ca of categoryAlignments) {
-    const weight = DEFAULT_WEIGHTS[ca.categoryId] ?? 1.0;
-    weightedSum += ca.alignment * weight;
-    totalWeight += weight;
-  }
-
-  const overallAlignment =
-    totalWeight > 0 ? Math.round(weightedSum / totalWeight) : 0;
-
-  return {
-    overallAlignment,
-    categoryAlignments,
-    createdAt: new Date().toISOString(),
-  };
-}
-
-// ── Enhanced Analyzers (pure functions) ───────────────────────
-
-/**
- * Analyze conflicts between partners at the category level.
- * For each category where |inviterScore - inviteeScore| ≥ 25:
- * - Classify severity and type
- * - Generate a human-readable description
- */
-export function analyzeConflicts(
-  categoryAlignments: CategoryAlignment[],
-  _inviterResults: BlueprintResults,
-  _inviteeResults: BlueprintResults,
-): ConflictItem[] {
-  const conflicts: ConflictItem[] = [];
-
-  for (const ca of categoryAlignments) {
-    const diff = Math.abs(ca.inviterScore - ca.inviteeScore);
-    if (diff < 25) continue;
-
-    const severity = classifySeverity(diff);
-    const type = classifyConflictType(ca.categoryId);
-
-    const description =
-      `You have different approaches to ${ca.categoryName.toLowerCase()}, ` +
-      `one partner scores ${ca.inviterScore} while the other scores ${ca.inviteeScore}.`;
-
-    conflicts.push({
-      categoryId: ca.categoryId,
-      categoryName: ca.categoryName,
-      severity,
-      type,
-      description,
-      inviterStance: `Scores ${ca.inviterScore}/100 in ${ca.categoryName}`,
-      inviteeStance: `Scores ${ca.inviteeScore}/100 in ${ca.categoryName}`,
-    });
-  }
-
-  return conflicts;
-}
-
 /**
  * Generate conversation guides for each conflict.
  * Uses a rule-based prompt bank keyed by category + conflict type.
@@ -365,137 +546,4 @@ export function generateConversationGuides(
   }
 
   return guides;
-}
-
-/**
- * Identify growth opportunities between partners:
- * - "shared": both score ≤ 40 → both can grow together
- * - "complementary": one ≥ 70, other ≤ 40 → teaching/learning dynamic
- */
-export function findGrowthOpportunities(
-  inviterResults: BlueprintResults,
-  inviteeResults: BlueprintResults,
-): GrowthOpportunity[] {
-  const inviterMap = buildCategoryMap(inviterResults);
-  const inviteeMap = buildCategoryMap(inviteeResults);
-  const opportunities: GrowthOpportunity[] = [];
-
-  for (const catId of CATEGORY_ORDER) {
-    const inviterCat = inviterMap.get(catId);
-    const inviteeCat = inviteeMap.get(catId);
-    const inviterScore = inviterCat?.score ?? 0;
-    const inviteeScore = inviteeCat?.score ?? 0;
-    const categoryName = CATEGORY_LABELS[catId as AssessmentCategory] ?? catId;
-
-    // "shared" growth: both low
-    if (inviterScore <= 40 && inviteeScore <= 40) {
-      opportunities.push({
-        categoryId: catId,
-        categoryName,
-        type: "shared",
-        description:
-          `You both have room to grow in ${categoryName.toLowerCase()}. ` +
-          `Working on this together can strengthen your relationship.`,
-        inviterScore,
-        inviteeScore,
-      });
-    }
-    // "complementary": one high, one low
-    else if (inviterScore >= 70 && inviteeScore <= 40) {
-      opportunities.push({
-        categoryId: catId,
-        categoryName,
-        type: "complementary",
-        description:
-          `You have complementary strengths in ${categoryName.toLowerCase()}. ` +
-          `One partner can support the other's growth in this area.`,
-        inviterScore,
-        inviteeScore,
-      });
-    } else if (inviteeScore >= 70 && inviterScore <= 40) {
-      opportunities.push({
-        categoryId: catId,
-        categoryName,
-        type: "complementary",
-        description:
-          `You have complementary strengths in ${categoryName.toLowerCase()}. ` +
-          `One partner can support the other's growth in this area.`,
-        inviterScore,
-        inviteeScore,
-      });
-    }
-  }
-
-  return opportunities;
-}
-
-/**
- * Find deal-breaker intersections across both partners.
- * For each category, checks if either or both partners triggered deal-breakers.
- */
-export function findDealBreakerIntersections(
-  inviterResults: BlueprintResults,
-  inviteeResults: BlueprintResults,
-): DealBreakerIntersection[] {
-  const inviterMap = buildCategoryMap(inviterResults);
-  const inviteeMap = buildCategoryMap(inviteeResults);
-  const intersections: DealBreakerIntersection[] = [];
-
-  for (const catId of CATEGORY_ORDER) {
-    const inviterCat = inviterMap.get(catId);
-    const inviteeCat = inviteeMap.get(catId);
-    const categoryName = CATEGORY_LABELS[catId as AssessmentCategory] ?? catId;
-
-    const inviterTriggered = inviterCat?.dealBreakerTriggered ?? false;
-    const inviteeTriggered = inviteeCat?.dealBreakerTriggered ?? false;
-    const bothTriggered = inviterTriggered && inviteeTriggered;
-
-    // Only include categories where at least one partner triggered a deal-breaker
-    if (!inviterTriggered && !inviteeTriggered) continue;
-
-    intersections.push({
-      categoryId: catId,
-      categoryName,
-      inviterTriggered,
-      inviteeTriggered,
-      bothTriggered,
-    });
-  }
-
-  return intersections;
-}
-
-/**
- * Orchestrator: generate a full ComparisonReport by combining all analyzers.
- * Pure function — no DB calls, no AI, no side effects.
- */
-export function generateComparisonReport(
-  pairingId: string,
-  inviterResults: BlueprintResults,
-  inviteeResults: BlueprintResults,
-): ComparisonReport {
-  const alignment = computeAlignment(inviterResults, inviteeResults);
-  const inviterMap = buildCategoryMap(inviterResults);
-  const inviteeMap = buildCategoryMap(inviteeResults);
-
-  const sharedStrengths = findSharedStrengths(inviterMap, inviteeMap);
-  const potentialConflicts = analyzeConflicts(
-    alignment.categoryAlignments,
-    inviterResults,
-    inviteeResults,
-  );
-  const conversationGuides = generateConversationGuides(potentialConflicts);
-  const growthOpportunities = findGrowthOpportunities(inviterResults, inviteeResults);
-  const dealBreakerIntersections = findDealBreakerIntersections(inviterResults, inviteeResults);
-
-  return {
-    pairingId,
-    overallCompatibility: alignment.overallAlignment,
-    categoryComparisons: alignment.categoryAlignments,
-    sharedStrengths,
-    potentialConflicts,
-    conversationGuides,
-    growthOpportunities,
-    dealBreakerIntersections,
-  };
 }

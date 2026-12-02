@@ -14,7 +14,7 @@ import type {
   ComparisonReport,
   PairingMessage,
 } from "@/types";
-import { computeAlignment, generateComparisonReport } from "./alignment";
+import { computeMatch, findMatchSession, saveMatchReport, NOT_ENOUGH_ANSWERS } from "./match";
 import { usersAreBlocked } from "./blocked";
 import type { BlueprintResults } from "@/lib/scoring/types";
 import { sendPartnerInviteEmail } from "@/lib/email/send";
@@ -62,39 +62,15 @@ async function getSessionResults(
   };
 }
 
-/**
- * Resolve a user's most recent completed assessment session.
- * Returns the latest session (by completed_at) with status "completed",
- * or falls back to the pairing's pinned session if none is found
- * (defensive — a pairing was created from a completed session, so this
- * is only hit when the session was deleted or its status changed).
- */
-async function resolveLatestCompletedSession(
-  supabase: SupabaseClient,
-  userId: string,
-  pinnedSessionId: string | null,
-): Promise<string | null> {
-  const { data: session } = await supabase
-    .from("assessment_sessions")
-    .select("id")
-    .eq("user_id", userId)
-    .eq("status", "completed")
-    .order("completed_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  return session?.id ?? pinnedSessionId;
-}
-
 /** Verify the auth'd user is a partner in the given pairing. */
 async function verifyPartner(
   supabase: SupabaseClient,
   pairingId: string,
   userId: string,
-): Promise<{ valid: boolean; pairing?: { inviter_user_id: string; invitee_user_id: string | null; inviter_session_id: string; invitee_session_id: string | null } }> {
+): Promise<{ valid: boolean; pairing?: { inviter_user_id: string; invitee_user_id: string | null; inviter_session_id: string; invitee_session_id: string | null; relationship_type: string | null } }> {
   const { data: pairing, error } = await supabase
     .from("pairings")
-    .select("inviter_user_id, invitee_user_id, inviter_session_id, invitee_session_id")
+    .select("inviter_user_id, invitee_user_id, inviter_session_id, invitee_session_id, relationship_type")
     .eq("id", pairingId)
     .single();
 
@@ -280,22 +256,27 @@ export async function acceptInvite(
     return { success: false, error: "Failed to accept invite." };
   }
 
-  // Find invitee's completed session with results
-  const { data: completedSession } = await supabase
-    .from("assessment_sessions")
-    .select("id")
-    .eq("user_id", userId)
-    .eq("status", "completed")
-    .order("completed_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  const relationshipType: RelationshipType = pairing.relationship_type === "platonic" ? "platonic" : "romantic";
 
-  if (!completedSession) {
+  // Choose each person's assessment; the inviter's pinned one comes first.
+  let inviteeSessionId: string | null;
+  let inviterSessionId: string;
+  try {
+    inviteeSessionId = await findMatchSession(serviceClientForPairing, relationshipType, userId);
+    inviterSessionId =
+      (await findMatchSession(serviceClientForPairing, relationshipType, pairing.inviter_user_id, pairing.inviter_session_id)) ??
+      pairing.inviter_session_id;
+  } catch (err) {
+    console.error("[acceptInvite] Session error:", err);
+    return { success: false, error: "Failed to accept invite." };
+  }
+
+  if (!inviteeSessionId) {
     return { success: false, error: "Complete your Compatibility Blueprint before accepting an invite." };
   }
 
   // Verify invitee has blueprint results
-  const inviteeResults = await getSessionResults(supabase, completedSession.id, userId);
+  const inviteeResults = await getSessionResults(supabase, inviteeSessionId, userId);
   if (!inviteeResults) {
     return { success: false, error: "Your results are not ready. Please compute your blueprint first." };
   }
@@ -338,7 +319,7 @@ export async function acceptInvite(
 
   console.log("[acceptInvite] Found inviter results in pairing, overall_score:", inviterResultsData.overallScore);
 
-  const inviterResults: BlueprintResults = {
+  let inviterResults: BlueprintResults = {
     sessionId: inviterResultsData.sessionId,
     userId: inviterResultsData.userId,
     categoryResults: inviterResultsData.categoryResults,
@@ -347,8 +328,24 @@ export async function acceptInvite(
     completedAt: inviterResultsData.completedAt,
   };
 
-  // Compute alignment
-  const alignmentResults = computeAlignment(inviterResults, inviteeResults);
+  if (inviterSessionId !== pairing.inviter_session_id) {
+    const other = await getSessionResults(serviceClientForPairing, inviterSessionId, pairing.inviter_user_id);
+    if (other) inviterResults = other;
+    else inviterSessionId = pairing.inviter_session_id;
+  }
+
+  let match;
+  try {
+    match = await computeMatch(
+      serviceClientForPairing,
+      relationshipType,
+      { userId: pairing.inviter_user_id, sessionId: inviterSessionId, results: inviterResults },
+      { userId, sessionId: inviteeSessionId, results: inviteeResults },
+    );
+  } catch (err) {
+    console.error("[acceptInvite] Match error:", err);
+    return { success: false, error: "Failed to accept invite." };
+  }
 
   // Update pairing — use service client since invitee isn't in RLS policy yet
   const serviceClientForUpdate = await createServiceClient();
@@ -356,9 +353,9 @@ export async function acceptInvite(
     .from("pairings")
     .update({
       invitee_user_id: userId,
-      invitee_session_id: completedSession.id,
+      invitee_session_id: inviteeSessionId,
       status: "completed",
-      alignment_results: alignmentResults,
+      alignment_results: match.alignment,
     })
     .eq("id", pairing.id);
 
@@ -367,34 +364,14 @@ export async function acceptInvite(
     return { success: false, error: "Failed to accept invite." };
   }
 
-  // Generate and save comparison report (use service client so it works regardless of RLS)
-  try {
-    const report = generateComparisonReport(pairing.id, inviterResults, inviteeResults);
-    const serviceClientForReport = await createServiceClient();
-    await serviceClientForReport.from("comparison_reports").upsert(
-      {
-        pairing_id: pairing.id,
-        overall_compatibility: report.overallCompatibility,
-        category_comparisons: report.categoryComparisons,
-        shared_strengths: report.sharedStrengths,
-        potential_conflicts: report.potentialConflicts,
-        conversation_guides: report.conversationGuides,
-        growth_opportunities: report.growthOpportunities,
-        deal_breaker_intersections: report.dealBreakerIntersections,
-      },
-      { onConflict: "pairing_id" },
-    );
-  } catch (err) {
-    console.error("Failed to save comparison report:", err);
-    // Non-fatal: pairing is still accepted, report can be regenerated later
-  }
+  // Best-effort: the pairing is accepted even if the report fails.
+  await saveMatchReport(serviceClientForUpdate, pairing.id, match);
 
   await auditLog(supabase, userId, "pairing.accept", "pairings", pairing.id, {
     invite_code: inviteCode,
-    overall_alignment: alignmentResults.overallAlignment,
+    overall_alignment: match.alignment.overallAlignment,
   });
-  const isPlatonic = pairing.relationship_type === "platonic";
-  const pLabel = isPlatonic ? "friend" : "partner";
+  const pLabel = relationshipType === "platonic" ? "friend" : "partner";
   await createNotification(
     pairing.inviter_user_id,
     "invite_accepted",
@@ -539,102 +516,6 @@ export async function getMyPairings(): Promise<{
 }
 
 // ── Enhanced Actions (Sprint 6) ───────────────────────────────
-
-/**
- * Save a comparison report for a pairing.
- * Fetches both users' blueprint_results, generates the report,
- * and upserts into the comparison_reports table.
- */
-export async function saveComparisonReport(
-  pairingId: string,
-): Promise<{ success: boolean; error?: string }> {
-  const auth = await requireUserId();
-  if (!auth.success) return auth;
-
-  const { supabase, userId } = auth;
-
-  // Verify user is a partner in the pairing
-  const partnerCheck = await verifyPartner(supabase, pairingId, userId);
-  if (!partnerCheck.valid || !partnerCheck.pairing) {
-    return { success: false, error: "You are not a partner in this pairing." };
-  }
-
-  const p = partnerCheck.pairing;
-  if (!p.invitee_user_id || !p.invitee_session_id) {
-    return { success: false, error: "This pairing has not been accepted yet." };
-  }
-
-  // Fetch both users' results via service client (bypass RLS for cross-user reads)
-  const serviceClient = await createServiceClient();
-
-  const { data: inviterResultRow, error: inviterFetchError } = await serviceClient
-    .from("blueprint_results")
-    .select("session_id, user_id, category_results, overall_score, overall_confidence, created_at, updated_at")
-    .eq("session_id", p.inviter_session_id)
-    .eq("user_id", p.inviter_user_id)
-    .maybeSingle();
-  if (inviterFetchError || !inviterResultRow) {
-    return { success: false, error: "Inviter's blueprint results are not available." };
-  }
-
-  const inviterResults: BlueprintResults = {
-    sessionId: inviterResultRow.session_id,
-    userId: inviterResultRow.user_id,
-    categoryResults: inviterResultRow.category_results,
-    overallScore: inviterResultRow.overall_score,
-    overallConfidence: inviterResultRow.overall_confidence,
-    completedAt: inviterResultRow.updated_at ?? inviterResultRow.created_at,
-  };
-
-  const { data: inviteeResultRow, error: inviteeFetchError } = await serviceClient
-    .from("blueprint_results")
-    .select("session_id, user_id, category_results, overall_score, overall_confidence, created_at, updated_at")
-    .eq("session_id", p.invitee_session_id)
-    .eq("user_id", p.invitee_user_id)
-    .maybeSingle();
-  if (inviteeFetchError || !inviteeResultRow) {
-    return { success: false, error: "Invitee's blueprint results are not available." };
-  }
-
-  const inviteeResults: BlueprintResults = {
-    sessionId: inviteeResultRow.session_id,
-    userId: inviteeResultRow.user_id,
-    categoryResults: inviteeResultRow.category_results,
-    overallScore: inviteeResultRow.overall_score,
-    overallConfidence: inviteeResultRow.overall_confidence,
-    completedAt: inviteeResultRow.updated_at ?? inviteeResultRow.created_at,
-  };
-
-  // Generate and upsert report
-  const report = generateComparisonReport(pairingId, inviterResults, inviteeResults);
-
-  const { error: upsertError } = await supabase
-    .from("comparison_reports")
-    .upsert(
-      {
-        pairing_id: pairingId,
-        overall_compatibility: report.overallCompatibility,
-        category_comparisons: report.categoryComparisons,
-        shared_strengths: report.sharedStrengths,
-        potential_conflicts: report.potentialConflicts,
-        conversation_guides: report.conversationGuides,
-        growth_opportunities: report.growthOpportunities,
-        deal_breaker_intersections: report.dealBreakerIntersections,
-      },
-      { onConflict: "pairing_id" },
-    );
-
-  if (upsertError) {
-    console.error("Error saving comparison report:", upsertError);
-    return { success: false, error: "Failed to save comparison report." };
-  }
-
-  await auditLog(supabase, userId, "comparison_report.save", "comparison_reports", pairingId, {
-    overall_compatibility: report.overallCompatibility,
-  });
-
-  return { success: true };
-}
 
 /**
  * Get a comparison report for a pairing.
@@ -841,95 +722,56 @@ export async function refreshReport(
   }
 
   // Re-fetch both users' results via service client (bypass RLS).
-  // Resolve each partner's most recent completed assessment session so a
-  // retaken assessment is reflected in the refreshed report; fall back to
-  // the pairing's pinned session if none is found (defensive).
+  // Use each partner's newest assessment with enough answers so a retaken one
+  // is reflected; fall back to the pairing's pinned session (defensive).
   const serviceClient2 = await createServiceClient();
+  const relationshipType: RelationshipType = p.relationship_type === "platonic" ? "platonic" : "romantic";
 
-  const inviterSessionId = await resolveLatestCompletedSession(
-    serviceClient2,
-    p.inviter_user_id,
-    p.inviter_session_id,
-  );
-  const inviteeSessionId = await resolveLatestCompletedSession(
-    serviceClient2,
-    p.invitee_user_id,
-    p.invitee_session_id,
-  );
-
-  if (!inviterSessionId || !inviteeSessionId) {
-    return { success: false, error: "Blueprint results are not available for both partners." };
-  }
-
-  const { data: inviterResultRow, error: inviterFetchError } = await serviceClient2
-    .from("blueprint_results")
-    .select("session_id, user_id, category_results, overall_score, overall_confidence, created_at, updated_at")
-    .eq("session_id", inviterSessionId)
-    .eq("user_id", p.inviter_user_id)
-    .maybeSingle();
-  if (inviterFetchError || !inviterResultRow) {
-    return { success: false, error: "Inviter's blueprint results are not available." };
-  }
-
-  const inviterResults: BlueprintResults = {
-    sessionId: inviterResultRow.session_id,
-    userId: inviterResultRow.user_id,
-    categoryResults: inviterResultRow.category_results,
-    overallScore: inviterResultRow.overall_score,
-    overallConfidence: inviterResultRow.overall_confidence,
-    completedAt: inviterResultRow.updated_at ?? inviterResultRow.created_at,
-  };
-
-  const { data: inviteeResultRow, error: inviteeFetchError } = await serviceClient2
-    .from("blueprint_results")
-    .select("session_id, user_id, category_results, overall_score, overall_confidence, created_at, updated_at")
-    .eq("session_id", inviteeSessionId)
-    .eq("user_id", p.invitee_user_id)
-    .maybeSingle();
-  if (inviteeFetchError || !inviteeResultRow) {
-    return { success: false, error: "Invitee's blueprint results are not available." };
-  }
-
-  const inviteeResults: BlueprintResults = {
-    sessionId: inviteeResultRow.session_id,
-    userId: inviteeResultRow.user_id,
-    categoryResults: inviteeResultRow.category_results,
-    overallScore: inviteeResultRow.overall_score,
-    overallConfidence: inviteeResultRow.overall_confidence,
-    completedAt: inviteeResultRow.updated_at ?? inviteeResultRow.created_at,
-  };
-
-  // Regenerate report
-  const report = generateComparisonReport(pairingId, inviterResults, inviteeResults);
-
-  // Update comparison_reports
-  const { error: upsertError } = await supabase
-    .from("comparison_reports")
-    .upsert(
-      {
-        pairing_id: pairingId,
-        overall_compatibility: report.overallCompatibility,
-        category_comparisons: report.categoryComparisons,
-        shared_strengths: report.sharedStrengths,
-        potential_conflicts: report.potentialConflicts,
-        conversation_guides: report.conversationGuides,
-        growth_opportunities: report.growthOpportunities,
-        deal_breaker_intersections: report.dealBreakerIntersections,
-      },
-      { onConflict: "pairing_id" },
-    );
-
-  if (upsertError) {
-    console.error("Error refreshing comparison report:", upsertError);
+  let inviterSessionId: string;
+  let inviteeSessionId: string;
+  try {
+    inviterSessionId = (await findMatchSession(serviceClient2, relationshipType, p.inviter_user_id)) ?? p.inviter_session_id;
+    inviteeSessionId = (await findMatchSession(serviceClient2, relationshipType, p.invitee_user_id)) ?? p.invitee_session_id;
+  } catch (err) {
+    console.error("[refreshReport] Session error:", err);
     return { success: false, error: "Failed to refresh comparison report." };
   }
 
-  // Also update the pairing's alignment_results with fresh alignment
-  const alignmentResults = computeAlignment(inviterResults, inviteeResults);
-  await supabase
+  const inviterResults = await getSessionResults(serviceClient2, inviterSessionId, p.inviter_user_id);
+  if (!inviterResults) {
+    return { success: false, error: "Inviter's blueprint results are not available." };
+  }
+  const inviteeResults = await getSessionResults(serviceClient2, inviteeSessionId, p.invitee_user_id);
+  if (!inviteeResults) {
+    return { success: false, error: "Invitee's blueprint results are not available." };
+  }
+
+  let match;
+  try {
+    match = await computeMatch(
+      serviceClient2,
+      relationshipType,
+      { userId: p.inviter_user_id, sessionId: inviterSessionId, results: inviterResults },
+      { userId: p.invitee_user_id, sessionId: inviteeSessionId, results: inviteeResults },
+    );
+  } catch (err) {
+    console.error("[refreshReport] Match error:", err);
+    return { success: false, error: "Failed to refresh comparison report." };
+  }
+  // Keep the existing match when the new one cannot be scored.
+  if (!match.report) return { success: false, error: NOT_ENOUGH_ANSWERS };
+
+  const report = await saveMatchReport(serviceClient2, pairingId, match);
+  if (!report) return { success: false, error: "Failed to refresh comparison report." };
+
+  const { error: alignmentError } = await supabase
     .from("pairings")
-    .update({ alignment_results: alignmentResults })
+    .update({ alignment_results: match.alignment })
     .eq("id", pairingId);
+  if (alignmentError) {
+    console.error("[refreshReport] Alignment update error:", alignmentError.message);
+    return { success: false, error: "Failed to refresh comparison report." };
+  }
 
   await auditLog(supabase, userId, "comparison_report.refresh", "comparison_reports", pairingId, {
     overall_compatibility: report.overallCompatibility,

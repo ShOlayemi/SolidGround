@@ -32,11 +32,11 @@
 // with invitee ids + fresh alignment_results; invitation lifecycle row →
 // 'accepted' + accepted_at (backfilled for invites created before
 // migration 034, which the web app never wrote); comparison_reports
-// upserted via generateComparisonReport; in-app notification to the
+// upserted via saveMatchReport; in-app notification to the
 // inviter via create_notification_for_user; audit row.
 // ──────────────────────────────────────────────────────────────
 import { createServiceClient } from "@/lib/supabase/server";
-import { computeAlignment } from "@/lib/pairings/alignment";
+import { computeMatch, findMatchSession, saveMatchReport } from "@/lib/pairings/match";
 import {
   authenticateRequest,
   auditLog,
@@ -44,7 +44,6 @@ import {
   json,
   notifyInviteAccepted,
   optionsResponse,
-  saveComparisonReport,
 } from "@/lib/pairings/mobile-api";
 import { usersAreBlocked } from "@/lib/pairings/blocked";
 import type { BlueprintResults } from "@/lib/scoring/types";
@@ -163,20 +162,24 @@ export async function POST(request: Request) {
     }
   }
 
-  // 6. Invitee's latest completed assessment session + blueprint results
-  //    (token-bound client: RLS scopes these to the caller's own rows).
-  const { data: completedSession } = await supabase
-    .from("assessment_sessions")
-    .select("id")
-    .eq("user_id", userId)
-    .eq("status", "completed")
-    .order("completed_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (!completedSession) {
+  // 6. Choose each person's assessment (the inviter's pinned one comes
+  //    first), then read the invitee's blueprint results.
+  const relationshipType = p.relationship_type === "platonic" ? "platonic" : "romantic";
+  let inviteeSessionId: string | null;
+  let inviterSessionId: string;
+  try {
+    inviteeSessionId = await findMatchSession(service, relationshipType, userId);
+    inviterSessionId =
+      (await findMatchSession(service, relationshipType, p.inviter_user_id, p.inviter_session_id)) ??
+      p.inviter_session_id;
+  } catch (err) {
+    console.error("[api/pairings/accept] Session error:", err);
+    return json({ error: "Failed to accept invite." }, 500);
+  }
+  if (!inviteeSessionId) {
     return json({ error: "Complete your Compatibility Blueprint before accepting an invite." }, 400);
   }
-  const inviteeResults = await getSessionResults(supabase, completedSession.id, userId);
+  const inviteeResults = await getSessionResults(supabase, inviteeSessionId, userId);
   if (!inviteeResults) {
     return json({ error: "Your results are not ready. Please compute your blueprint first." }, 400);
   }
@@ -217,7 +220,7 @@ export async function POST(request: Request) {
   if (!inviterResultsData) {
     return json({ error: "The inviter's results are not available." }, 400);
   }
-  const inviterResults: BlueprintResults = {
+  let inviterResults: BlueprintResults = {
     sessionId: inviterResultsData.sessionId,
     userId: inviterResultsData.userId,
     categoryResults: inviterResultsData.categoryResults,
@@ -226,16 +229,33 @@ export async function POST(request: Request) {
     completedAt: inviterResultsData.completedAt,
   };
 
-  // 8. Compute alignment and complete the pairing (service client — the
+  if (inviterSessionId !== p.inviter_session_id) {
+    const other = await getSessionResults(service, inviterSessionId, p.inviter_user_id);
+    if (other) inviterResults = other;
+    else inviterSessionId = p.inviter_session_id;
+  }
+
+  // 8. Compute the match and complete the pairing (service client — the
   //    invitee is not yet in the RLS UPDATE policy).
-  const alignmentResults = computeAlignment(inviterResults, inviteeResults);
+  let match;
+  try {
+    match = await computeMatch(
+      service,
+      relationshipType,
+      { userId: p.inviter_user_id, sessionId: inviterSessionId, results: inviterResults },
+      { userId, sessionId: inviteeSessionId, results: inviteeResults },
+    );
+  } catch (err) {
+    console.error("[api/pairings/accept] Match error:", err);
+    return json({ error: "Failed to accept invite." }, 500);
+  }
   const { error: updateError } = await service
     .from("pairings")
     .update({
       invitee_user_id: userId,
-      invitee_session_id: completedSession.id,
+      invitee_session_id: inviteeSessionId,
       status: "completed",
-      alignment_results: alignmentResults,
+      alignment_results: match.alignment,
     })
     .eq("id", p.id);
   if (updateError) {
@@ -268,16 +288,15 @@ export async function POST(request: Request) {
     }
   }
 
-  // 10. Generate + upsert the comparison report (non-fatal on failure —
+  // 10. Upsert the comparison report (non-fatal on failure —
   //    the pairing is still accepted and the report can be regenerated).
-  await saveComparisonReport(p.id, inviterResults, inviteeResults);
+  await saveMatchReport(service, p.id, match);
 
   // 11. Notification + audit (non-fatal).
-  const relationshipType = p.relationship_type === "platonic" ? "platonic" : "romantic";
   await notifyInviteAccepted(p.inviter_user_id, relationshipType, p.id);
   await auditLog(userId, "pairing.accept", "pairings", p.id, {
     invite_code: inviteCode,
-    overall_alignment: alignmentResults.overallAlignment,
+    overall_alignment: match.alignment.overallAlignment,
   });
 
   // 12. Minimal response — never echo pairing contents back to the client.

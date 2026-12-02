@@ -95,7 +95,9 @@ export default async function PairingsPage() {
                     {deleted
                       ? "Your partner deleted their account, so this pairing and its Alignment Match™ are no longer available."
                       : pairing.status === "completed"
-                        ? `Alignment: ${pairing.alignment_results?.overallAlignment ?? "—"}%`
+                        ? pairing.alignment_results?.overallAlignment == null
+                          ? "Not enough answers to compare yet"
+                          : `Alignment: ${pairing.alignment_results.overallAlignment}%`
                         : pairing.status === "accepted"
                           ? "Accepted — computing..."
                           : "Pending — waiting for partner"}

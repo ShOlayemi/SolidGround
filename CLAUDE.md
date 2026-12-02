@@ -72,9 +72,11 @@ RLS constraints that shape the code:
 
 ### Scoring and alignment
 
-Deterministic, with no AI involved; see `src/lib/scoring/README.md`. Flow: `assessment/questions.ts` → `scoring/compute.ts` → `scoring/engine.ts` → `blueprint_results` → `pairings/alignment.ts` → `comparison_reports` → Journey topics.
+Deterministic, with no AI involved; see `src/lib/scoring/README.md`. Blueprint flow: `assessment/questions.ts` → `scoring/compute.ts` → `scoring/engine.ts` → `blueprint_results`.
 
-The 12 category ids in `CATEGORY_ORDER` key the weights, the conflict map and the prompt bank, and question ids key `scoring-config.ts`; keep these in sync when editing the question bank. `SCORE_BANDS` holds the shared score thresholds.
+Matches (version 2, `src/lib/pairings/README.md`) compare raw `assessment_answers`, not Blueprint scores: `pairings/match.ts` (the one path for web and mobile) → `pairings/alignment.ts` → `pairings.alignment_results` + `comparison_reports` → Journey topics. `findMatchSession` picks each person's newest assessment with enough answers. `overallAlignment` is null when there are too few shared answers, and then there is no report row. Matches without `version` predate version 2 and change only on Refresh. Match output must never reveal which person gave which answer, and the web must not show a partner's category scores (`inviterScore`/`inviteeScore` are kept only for the mobile app).
+
+The 12 category ids in `CATEGORY_ORDER` key the weights, the conflict map and the prompt bank, and question ids key `scoring-config.ts` and `pairings/matching-config.ts`; keep these in sync when editing the question bank. `SCORE_BANDS` holds the shared score thresholds.
 
 ### AI
 

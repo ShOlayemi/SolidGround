@@ -7,7 +7,7 @@ import {
   respondToConnectionRequest,
   cancelConnectionRequest,
 } from "@/lib/connections/actions";
-import { makeBlueprintResults } from "@/lib/__tests__/helpers/blueprintFixture";
+import { makeAnswerRows, makeBlueprintResults } from "@/lib/__tests__/helpers/blueprintFixture";
 import type { AssessmentCategory } from "@/types";
 
 const USER_A = "user-a";
@@ -16,6 +16,7 @@ const REQUEST_ID = "request-1";
 
 function seedBlueprint(userId: string, sessionId: string, scores: Partial<Record<AssessmentCategory, number>> = {}): void {
   const results = makeBlueprintResults(userId, sessionId, scores);
+  mockSupabase.seed("assessment_answers", makeAnswerRows(sessionId));
   mockSupabase.seed("assessment_sessions", [{
     id: sessionId,
     user_id: userId,
@@ -232,6 +233,23 @@ describe("connection actions", () => {
       relationship_type: "romantic",
     });
     expect(mockSupabase.tables.comparison_reports).toHaveLength(1);
+  });
+
+  it("respondToConnectionRequest leaves the request pending when the match fails", async () => {
+    for (const missing of ["results", "answers"]) {
+      mockSupabase.reset();
+      mockSupabase.setSession(USER_B);
+      seedRequest();
+      seedBlueprint(USER_B, "session-b");
+      if (missing === "answers") {
+        seedBlueprint(USER_A, "session-a");
+        mockSupabase.failTable("assessment_answers", "db down");
+      }
+
+      expect((await respondToConnectionRequest(REQUEST_ID, true)).success).toBe(false);
+      expect(mockSupabase.tables.connection_requests[0].status).toBe("pending");
+      expect(mockSupabase.tables.pairings ?? []).toHaveLength(0);
+    }
   });
 
   it("respondToConnectionRequest passes through relationship_type to pairing", async () => {

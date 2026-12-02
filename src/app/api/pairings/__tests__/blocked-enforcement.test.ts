@@ -15,9 +15,8 @@
 //   • RPC failure → 500 user-safe (fail closed)
 //   • unblocked flows unchanged (accept 200, disconnect 200, refresh 200)
 //
-// The auth helper, the service client, and pairingIsBlocked are all
-// mocked — no network, no DB. computeAlignment stays real (pure) so
-// the unblocked paths exercise the actual accept/refresh computation.
+// The auth helper, the service client, pairingIsBlocked and the match
+// steps are all mocked — no network, no DB.
 // Runner: `bun test` (the repo's suite; vitest-style imports).
 // ──────────────────────────────────────────────────────────────
 import { mock } from "bun:test";
@@ -38,7 +37,7 @@ function optionsResponse() {
   return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
 }
 
-/** BlueprintResults fixture (one category is enough for computeAlignment). */
+/** BlueprintResults fixture. */
 const RESULTS = {
   sessionId: "session-1",
   userId: "user-test-1",
@@ -72,6 +71,9 @@ const state = {
 
 /** Mutable result of the mocked pairingIsBlocked: false | true | "throw". */
 let blockMode: boolean | "throw" = false;
+
+/** Whether the mocked match has enough answers to score. */
+let scored = true;
 
 /** Audit rows written through the mocked auditLog. */
 let auditCalls: Array<Record<string, unknown>> = [];
@@ -143,9 +145,17 @@ mock.module("@/lib/pairings/mobile-api", () => ({
     auditCalls.push({ userId, action, resource, resourceId, details });
   },
   getSessionResults: async () => RESULTS,
-  resolveLatestCompletedSession: async () => "session-1",
-  saveComparisonReport: async () => ({ ok: true, report: FAKE_REPORT }),
   notifyInviteAccepted: async () => {},
+}));
+
+mock.module("@/lib/pairings/match", () => ({
+  NOT_ENOUGH_ANSWERS: "not enough",
+  findMatchSession: async () => "session-1",
+  computeMatch: async () => ({
+    alignment: { overallAlignment: scored ? 50 : null, categoryAlignments: [], createdAt: "" },
+    report: scored ? FAKE_REPORT : null,
+  }),
+  saveMatchReport: async () => FAKE_REPORT,
 }));
 
 mock.module("@/lib/supabase/server", () => ({
@@ -213,6 +223,7 @@ function post(handler: (r: Request) => Promise<Response>, body: unknown, headers
 
 beforeEach(() => {
   blockMode = false;
+  scored = true;
   auditCalls = [];
   state.pairing = null;
   state.invitation = null;
@@ -358,6 +369,14 @@ describe("blocked-user enforcement: POST /api/pairings/refresh", () => {
     blockMode = false;
     const res = await post(refreshPost, { pairingId: "pairing-1" });
     expect(res.status).toBe(403);
+  });
+
+  it("returns 400 and keeps the existing match when there are too few answers", async () => {
+    state.pairing = completedPairing();
+    scored = false;
+    const res = await post(refreshPost, { pairingId: "pairing-1" });
+    expect(res.status).toBe(400);
+    expect(state.pairingUpdates).toBe(0);
   });
 
   it("refreshes an unblocked participant pairing (unchanged flow)", async () => {

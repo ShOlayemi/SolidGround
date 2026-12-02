@@ -16,10 +16,10 @@ import {
   acceptInvite,
   getMyPairings,
   getComparisonReport,
-  saveComparisonReport,
   refreshReport,
 } from "@/lib/pairings/actions";
-import { makeBlueprintResults } from "./helpers/blueprintFixture";
+import { makeAnswerRows, makeBlueprintResults, type AnswerSet } from "./helpers/blueprintFixture";
+import { NOT_ENOUGH_ANSWERS } from "@/lib/pairings/match";
 import type { AssessmentCategory } from "@/types";
 import type { BlueprintResults } from "@/lib/scoring/types";
 
@@ -44,7 +44,9 @@ function seedBlueprint(
   userId: string,
   sessionId: string,
   scores: Partial<Record<AssessmentCategory, number>> = {},
+  answers: AnswerSet = {},
 ): BlueprintResults {
+  mockSupabase.seed("assessment_answers", makeAnswerRows(sessionId, answers));
   const results = makeBlueprintResults(userId, sessionId, scores);
   mockSupabase.seed("blueprint_results", [
     {
@@ -161,7 +163,7 @@ describe("pairings flow", () => {
     // Invitee accepts
     mockSupabase.setSession(USER_B);
     seedCompletedSession(USER_B, SESSION_B);
-    seedBlueprint(USER_B, SESSION_B, { core_values: 70, children: 85 });
+    seedBlueprint(USER_B, SESSION_B, { core_values: 70, children: 85 }, { children_05: "none" });
 
     const accept = await acceptInvite(inviteCode);
     expect(accept.success).toBe(true);
@@ -182,7 +184,9 @@ describe("pairings flow", () => {
     expect(reports[0].pairing_id).toBe(pairingId);
     expect(reports[0].overall_compatibility).toBeGreaterThanOrEqual(0);
     expect(reports[0].category_comparisons).toHaveLength(12);
-    expect((reports[0] as Record<string, unknown>).potential_conflicts as unknown[]).toHaveLength(1); // children conflict 30 vs 85
+    expect(reports[0].overall_compatibility).toBe(44); // opposite wishes about children
+    expect(reports[0].potential_conflicts).toHaveLength(1);
+    expect(pairing.alignment_results).toMatchObject({ version: 2, overallAlignment: 44, coverage: 100 });
 
     // Inviter notified via RPC (cross-user notification)
     const notificationCall = mockSupabase.rpcCalls.find(
@@ -197,10 +201,10 @@ describe("pairings flow", () => {
     expect(fetched.success).toBe(true);
     expect(fetched.report?.pairingId).toBe(pairingId);
     expect(fetched.report?.categoryComparisons).toHaveLength(12);
-    expect(fetched.report?.dealBreakerIntersections).toHaveLength(0); // no deal-breakers triggered in test data
+    expect(fetched.report?.dealBreakerIntersections).toHaveLength(1);
   });
 
-  it("regenerates the report via saveComparisonReport and refreshReport", async () => {
+  it("regenerates the report via refreshReport", async () => {
     mockSupabase.setSession(USER_A);
     seedCompletedSession(USER_A, SESSION_A);
     seedBlueprint(USER_A, SESSION_A);
@@ -212,9 +216,6 @@ describe("pairings flow", () => {
     await acceptInvite(invite.inviteCode!);
 
     const pairingId = (mockSupabase.tables["pairings"] ?? [])[0].id as string;
-
-    const saved = await saveComparisonReport(pairingId);
-    expect(saved.success).toBe(true);
 
     const refreshed = await refreshReport(pairingId);
     expect(refreshed.success).toBe(true);
@@ -241,7 +242,7 @@ describe("pairings flow", () => {
     // Inviter retakes the assessment → newer completed session with different results
     const SESSION_A2 = "session-a2";
     seedCompletedSession(USER_A, SESSION_A2, "2026-08-02T10:00:00.000Z");
-    seedBlueprint(USER_A, SESSION_A2, { core_values: 20 });
+    seedBlueprint(USER_A, SESSION_A2, { core_values: 20 }, { core_values_01: 5, core_values_04: 5 });
 
     const refreshed = await refreshReport(pairingId);
     expect(refreshed.success).toBe(true);
@@ -253,6 +254,7 @@ describe("pairings flow", () => {
     );
     // New session (20) is used, not the pinned session (80)
     expect(coreValues?.inviterScore).toBe(20);
+    expect(coreValues?.alignment).toBe(88); // two of eight answers now two steps apart
     expect(coreValues?.inviteeScore).toBe(70);
   });
 
@@ -272,9 +274,7 @@ describe("pairings flow", () => {
     // Simulate the inviter's session no longer being completed (e.g. status changed)
     mockSupabase.tables["assessment_sessions"] = (
       mockSupabase.tables["assessment_sessions"] ?? []
-    )
-      .filter((s) => !(s.user_id === USER_A && s.status === "completed"))
-      .map((s) => (s.user_id === USER_A ? { ...s, status: "in_progress" } : s));
+    ).map((s) => (s.user_id === USER_A ? { ...s, status: "in_progress" } : s));
 
     const refreshed = await refreshReport(pairingId);
     expect(refreshed.success).toBe(true);
@@ -286,6 +286,105 @@ describe("pairings flow", () => {
       (c) => c.categoryId === "core_values",
     );
     expect(coreValues?.inviterScore).toBe(80);
+  });
+
+  /** A's invite, accepted by B. */
+  async function connect(answersB: AnswerSet = {}) {
+    mockSupabase.setSession(USER_A);
+    seedCompletedSession(USER_A, SESSION_A);
+    seedBlueprint(USER_A, SESSION_A);
+    const invite = await createInvite(SESSION_A);
+    mockSupabase.setSession(USER_B);
+    seedCompletedSession(USER_B, SESSION_B);
+    seedBlueprint(USER_B, SESSION_B, {}, answersB);
+    return acceptInvite(invite.inviteCode!);
+  }
+  const unanswered = Object.fromEntries(
+    makeAnswerRows("x").slice(0, 60).map((row) => [row.question_id, undefined]),
+  );
+
+  it("connects without a score or report when too few questions are answered", async () => {
+    expect((await connect(unanswered)).success).toBe(true);
+    expect(mockSupabase.tables.pairings[0]).toMatchObject({
+      status: "completed",
+      alignment_results: { overallAlignment: null, categoryAlignments: [] },
+    });
+    expect(mockSupabase.tables.comparison_reports ?? []).toHaveLength(0);
+  });
+
+  it("keeps the existing match when a refresh cannot be scored", async () => {
+    const { pairingId } = await connect();
+    const before = JSON.stringify([mockSupabase.tables.pairings[0], mockSupabase.tables.comparison_reports]);
+    mockSupabase.tables.assessment_answers = mockSupabase.tables.assessment_answers.slice(0, 20);
+
+    expect(await refreshReport(pairingId!)).toEqual({ success: false, error: NOT_ENOUGH_ANSWERS });
+    expect(JSON.stringify([mockSupabase.tables.pairings[0], mockSupabase.tables.comparison_reports])).toBe(before);
+  });
+
+  it("replaces an older match only when refreshed", async () => {
+    const { pairingId } = await connect({ children_05: "none" });
+    mockSupabase.tables.pairings[0].alignment_results = { overallAlignment: 98, categoryAlignments: [], createdAt: "" };
+    expect((await getMyPairings()).pairings?.[0].alignment_results?.overallAlignment).toBe(98);
+
+    expect((await refreshReport(pairingId!)).success).toBe(true);
+    expect(mockSupabase.tables.pairings[0].alignment_results).toMatchObject({ version: 2, overallAlignment: 44 });
+  });
+
+  it("skips children in friendships", async () => {
+    const { pairingId } = await connect({ children_05: "none" });
+    mockSupabase.tables.pairings[0].relationship_type = "platonic";
+    expect((await refreshReport(pairingId!)).success).toBe(true);
+    const report = (await getComparisonReport(pairingId!)).report!;
+    expect(report.categoryComparisons.some((c) => c.categoryId === "children")).toBe(false);
+    expect(report.overallCompatibility).toBeGreaterThan(69);
+  });
+
+  it("refuses to accept when answers cannot be read", async () => {
+    mockSupabase.failTable("assessment_answers", "db down");
+    expect((await connect()).success).toBe(false);
+    expect(mockSupabase.tables.pairings[0]).toMatchObject({ status: "pending" });
+  });
+
+  it("never compares answers from a session the inviter does not own", async () => {
+    mockSupabase.setSession(USER_A);
+    seedCompletedSession(USER_A, SESSION_A);
+    seedBlueprint(USER_A, SESSION_A);
+    const invite = await createInvite(SESSION_A);
+    seedCompletedSession("victim", "victim-session");
+    seedBlueprint("victim", "victim-session");
+    mockSupabase.tables.pairings[0].inviter_session_id = "victim-session";
+
+    mockSupabase.setSession(USER_B);
+    seedCompletedSession(USER_B, SESSION_B);
+    seedBlueprint(USER_B, SESSION_B);
+    expect((await acceptInvite(invite.inviteCode!)).success).toBe(false);
+    expect(mockSupabase.tables.pairings[0]).toMatchObject({ status: "pending" });
+  });
+
+  it("uses an earlier full assessment when the latest is incomplete", async () => {
+    const { pairingId } = await connect();
+    seedCompletedSession(USER_B, "partial", "2026-08-05T10:00:00.000Z");
+    seedBlueprint(USER_B, "partial", { core_values: 99 }, unanswered);
+
+    expect((await refreshReport(pairingId!)).success).toBe(true);
+    const report = (await getComparisonReport(pairingId!)).report!;
+    expect(report.categoryComparisons[0].inviteeScore).toBe(50); // the full one, not "partial"
+  });
+
+  it("accepts an invite pinned to an incomplete assessment using a full one", async () => {
+    mockSupabase.setSession(USER_A);
+    seedCompletedSession(USER_A, "partial", "2026-08-05T10:00:00.000Z");
+    seedBlueprint(USER_A, "partial", {}, unanswered);
+    const invite = await createInvite("partial");
+    seedCompletedSession(USER_A, SESSION_A);
+    seedBlueprint(USER_A, SESSION_A, { core_values: 77 });
+
+    mockSupabase.setSession(USER_B);
+    seedCompletedSession(USER_B, SESSION_B);
+    seedBlueprint(USER_B, SESSION_B);
+    expect((await acceptInvite(invite.inviteCode!)).success).toBe(true);
+    expect(mockSupabase.tables.pairings[0].alignment_results).toMatchObject({ coverage: 100 });
+    expect(mockSupabase.tables.comparison_reports[0].category_comparisons).toMatchObject([{ inviterScore: 77 }, ...Array(11).fill({})]);
   });
 
   it("rejects accepting your own invite", async () => {

@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { auditLog } from "@/lib/audit";
 import { QUESTIONS, getQuestionById, CATEGORY_ORDER, CATEGORY_LABELS } from "./questions";
+import { missingQuestionIds } from "./completeness";
 import type { RelationshipType } from "@/types";
 import type {
   AssessmentSession,
@@ -457,8 +458,9 @@ export async function resetSession(mode: RelationshipType = "romantic"): Promise
 }
 
 /**
- * Mark a session as completed. Snapshots all answers into the
- * responses JSONB column and sets completed_at.
+ * Mark a session as completed once every question for its mode has a valid
+ * answer. Snapshots all answers into the responses JSONB column and sets
+ * completed_at.
  */
 export async function completeSession(
   sessionId: string,
@@ -471,7 +473,7 @@ export async function completeSession(
   // Verify ownership
   const { data: session, error: sessionError } = await supabase
     .from("assessment_sessions")
-    .select("id, user_id, status")
+    .select("id, user_id, status, mode")
     .eq("id", sessionId)
     .single();
 
@@ -494,6 +496,18 @@ export async function completeSession(
   if (answersError) {
     console.error("Error fetching answers:", answersError);
     return { success: false, error: "Failed to fetch answers for snapshot." };
+  }
+
+  const answered = new Set(
+    (answers ?? []).filter((a) => validateAnswer(a.question_id, a.answer).valid).map((a) => a.question_id as string),
+  );
+  const missing = missingQuestionIds(session.mode, answered);
+  if (missing.length > 0) {
+    return {
+      success: false,
+      error: `Answer the remaining ${missing.length} question${missing.length === 1 ? "" : "s"} to see your results.`,
+      missingQuestionIds: missing,
+    };
   }
 
   // Build responses snapshot
