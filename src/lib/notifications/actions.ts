@@ -69,8 +69,8 @@ export async function createNotification(userId: string, type: NotificationType,
     // session client. Migration 036 (F2) revokes EXECUTE on
     // create_notification_for_user from authenticated/anon — the RPC is
     // service-role-only, so any client-side caller would start failing
-    // once that migration is applied. Mirrors mobile-api.ts
-    // notifyInviteAccepted(). SECURITY DEFINER RPC, so the insert itself
+    // once that migration is applied. Mirrors
+    // notifications/notify.ts. SECURITY DEFINER RPC, so the insert itself
     // still works for the service role.
     const service = await createServiceClient();
     const { data: notificationId, error } = await service.rpc("create_notification_for_user", { target_user_id: userId, notification_type: type, notification_title: title, notification_message: message, notification_data: data ?? null });

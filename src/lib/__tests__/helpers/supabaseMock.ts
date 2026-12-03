@@ -20,7 +20,8 @@ type Filter =
   | { op: "eq"; col: string; value: unknown }
   | { op: "neq"; col: string; value: unknown }
   | { op: "in"; col: string; value: unknown[] }
-  | { op: "or"; raw: string };
+  | { op: "or"; raw: string }
+  | { op: "is"; col: string; value: null };
 
 interface QueryState {
   table: string;
@@ -92,6 +93,8 @@ function matches(row: Row, filter: Filter): boolean {
       return (filter.value as unknown[]).includes(row[filter.col]);
     case "or":
       return orMatches(row, filter.raw);
+    case "is":
+      return row[filter.col] === null || row[filter.col] === undefined;
   }
 }
 
@@ -150,6 +153,10 @@ class QueryBuilder {
     this.state.filters.push({ op: "in", col, value: values });
     return this;
   }
+  is(col: string, value: null): this {
+    this.state.filters.push({ op: "is", col, value });
+    return this;
+  }
   or(raw: string): this {
     this.state.filters.push({ op: "or", raw });
     return this;
@@ -176,8 +183,9 @@ class QueryBuilder {
     this.state.payload = payload;
     return this;
   }
-  delete(): this {
+  delete(opts?: { count?: "exact" }): this {
     this.state.action = "delete";
+    if (opts?.count) this.state.countOptions = { count: opts.count };
     return this;
   }
   upsert(payload: Row | Row[], opts?: { onConflict?: string }): this {
@@ -270,13 +278,18 @@ class QueryBuilder {
       for (const t of targets) {
         Object.assign(t, s.payload);
       }
+      // .update().select() returns the changed rows, as PostgREST does.
+      if (s.columns !== undefined) {
+        const changed = targets.map((r) => project(r, s.columns));
+        return Promise.resolve({ data: opts.single ? (changed[0] ?? null) : changed, error: null, count: null });
+      }
       return Promise.resolve({ data: null, error: null, count: null });
     }
 
     if (s.action === "delete") {
       const targets = new Set(this.matchedRows());
       this.store.tables[s.table] = table.filter((row) => !targets.has(row));
-      return Promise.resolve({ data: null, error: null, count: null });
+      return Promise.resolve({ data: null, error: null, count: s.countOptions?.count === "exact" ? targets.size : null });
     }
 
     if (s.action === "upsert") {

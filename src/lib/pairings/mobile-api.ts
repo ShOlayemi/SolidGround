@@ -36,7 +36,6 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { createServiceClient } from "@/lib/supabase/server";
 import { auditLog as writeAuditLog } from "@/lib/audit";
 import type { BlueprintResults } from "@/lib/scoring/types";
-import type { RelationshipType } from "@/types";
 
 /** CORS headers for browser (mobile web build) callers. */
 const CORS_HEADERS = {
@@ -125,43 +124,4 @@ export async function getSessionResults(
     overallConfidence: row.overall_confidence,
     completedAt: row.updated_at ?? row.created_at,
   };
-}
-
-/**
- * Notify the pairing inviter that their invite was accepted. Replicates
- * createNotification()'s cross-user path (src/lib/notifications/actions.ts):
- * honor in-app notification preferences, then emit via the SECURITY
- * DEFINER RPC create_notification_for_user (migration 020). Service client
- * so it works for the mobile caller. Non-fatal on error.
- */
-export async function notifyInviteAccepted(
-  inviterUserId: string,
-  relationshipType: RelationshipType,
-  pairingId: string,
-): Promise<void> {
-  try {
-    const service = await createServiceClient();
-    const { data: prefs } = await service
-      .from("profiles")
-      .select("notification_preferences")
-      .eq("id", inviterUserId)
-      .maybeSingle();
-    const inApp = (
-      prefs?.notification_preferences as
-        | { in_app?: Record<string, boolean> }
-        | null
-        | undefined
-    )?.in_app;
-    if (inApp && inApp["invite_accepted"] === false) return;
-    const label = relationshipType === "platonic" ? "friend" : "partner";
-    await service.rpc("create_notification_for_user", {
-      target_user_id: inviterUserId,
-      notification_type: "invite_accepted",
-      notification_title: `${label.charAt(0).toUpperCase() + label.slice(1)} invite accepted`,
-      notification_message: `Your ${label} has accepted the invitation and your alignment report is ready.`,
-      notification_data: { pairing_id: pairingId, href: `/dashboard/pairings/${pairingId}` },
-    });
-  } catch (err) {
-    console.error("[api/pairings] Invite-accepted notification error:", err);
-  }
 }

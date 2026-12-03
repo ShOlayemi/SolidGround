@@ -82,8 +82,10 @@ function makeService() {
   const builder: Record<string, unknown> = {};
   const chain = () => builder;
   let pendingOp: "update" | "delete" | null = null;
+  let table = "";
   builder.select = chain;
   builder.eq = chain;
+  builder.is = chain;
   builder.order = chain;
   builder.limit = chain;
   builder.single = async () => {
@@ -91,7 +93,10 @@ function makeService() {
     return { data: null, error: { message: "not found" } };
   };
   builder.maybeSingle = async () => {
-    if (state.invitation) return { data: state.invitation, error: null };
+    if (table === "blueprint_results") {
+      return { data: { session_id: RESULTS.sessionId, user_id: RESULTS.userId, category_results: RESULTS.categoryResults, overall_score: 60, overall_confidence: 0.8, created_at: RESULTS.completedAt }, error: null };
+    }
+    if (table === "pairing_invitations" && state.invitation) return { data: state.invitation, error: null };
     return { data: null, error: null };
   };
   builder.update = () => {
@@ -106,12 +111,20 @@ function makeService() {
   // .update(v).eq(...) / .delete().eq(...) chains are awaited, so the
   // builder doubles as a thenable that resolves to the query result.
   builder.then = async (resolve: (v: unknown) => unknown) => {
-    if (pendingOp === "update") state.pairingUpdates += 1;
-    if (pendingOp === "delete") state.pairingDeletes += 1;
+    const op = pendingOp;
     pendingOp = null;
-    return resolve({ data: null, error: null });
+    if (table !== "pairings") return resolve({ data: null, error: null });
+    if (op === "update") state.pairingUpdates += 1;
+    if (op === "delete") state.pairingDeletes += 1;
+    // A conditional update returns the rows it changed.
+    return resolve({ data: op === "update" ? [{ id: "pairing-1" }] : null, error: null });
   };
-  return { from: () => builder };
+  return {
+    from: (name: string) => {
+      table = name;
+      return builder;
+    },
+  };
 }
 
 function makeTokenSupabase() {
@@ -147,6 +160,14 @@ mock.module("@/lib/pairings/mobile-api", () => ({
   getSessionResults: async () => RESULTS,
   notifyInviteAccepted: async () => {},
 }));
+
+// The shared pairing code audits and notifies through these modules.
+mock.module("@/lib/audit", () => ({
+  auditLog: async (_client: unknown, userId: string, action: string, resource: string, resourceId: string, details: Record<string, unknown>) => {
+    auditCalls.push({ userId, action, resource, resourceId, details });
+  },
+}));
+mock.module("@/lib/notifications/notify", () => ({ notifyUser: async () => {} }));
 
 mock.module("@/lib/pairings/match", () => ({
   NOT_ENOUGH_ANSWERS: "not enough",

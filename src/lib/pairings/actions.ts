@@ -15,7 +15,8 @@ import type {
   PairingMessage,
 } from "@/types";
 import { computeMatch, findMatchSession, saveMatchReport, NOT_ENOUGH_ANSWERS } from "./match";
-import { usersAreBlocked } from "./blocked";
+import { acceptPendingInvite } from "./accept";
+import { removePairing } from "./remove";
 import type { BlueprintResults } from "@/lib/scoring/types";
 import { sendPartnerInviteEmail } from "@/lib/email/send";
 import { createNotification } from "@/lib/notifications/actions";
@@ -223,164 +224,21 @@ export async function acceptInvite(
   const auth = await requireUserId();
   if (!auth.success) return auth;
 
-  const { supabase, userId } = auth;
+  // Shared with POST /api/pairings/accept (src/lib/pairings/accept.ts).
+  const result = await acceptPendingInvite(await createServiceClient(), auth.userId, inviteCode);
+  return result.ok ? { success: true, pairingId: result.pairingId } : { success: false, error: result.error };
+}
 
-  // Use service client to read pairing (RLS blocks invitee from reading
-  // pending pairings because invitee_user_id is still null at this point).
-  const serviceClientForPairing = await createServiceClient();
-  const { data: pairing, error: pairingError } = await serviceClientForPairing
-    .from("pairings")
-    .select("id, invite_code, inviter_user_id, invitee_user_id, inviter_session_id, invitee_session_id, status, relationship_type, alignment_results, created_at, updated_at")
-    .eq("invite_code", inviteCode)
-    .single();
+/**
+ * Remove a match the signed-in user belongs to. Shared with
+ * POST /api/pairings/disconnect; each person keeps their own Blueprint.
+ */
+export async function disconnectPairing(pairingId: string): Promise<{ success: boolean; error?: string }> {
+  const auth = await requireUserId();
+  if (!auth.success) return auth;
 
-  if (pairingError || !pairing) {
-    return { success: false, error: "Invite not found." };
-  }
-  if (pairing.status !== "pending") {
-    return { success: false, error: "This invite is no longer available." };
-  }
-  if (pairing.inviter_user_id === userId) {
-    return { success: false, error: "You cannot accept your own invite." };
-  }
-
-  // Compare the two users directly: a pending pairing has no invitee yet, so
-  // pairingIsBlocked() could never match. Same copy as an unavailable invite
-  // so the caller cannot learn that a block exists; fail closed on error.
-  try {
-    if (await usersAreBlocked(serviceClientForPairing, pairing.inviter_user_id, userId)) {
-      return { success: false, error: "This invite is no longer available." };
-    }
-  } catch (err) {
-    console.error("[acceptInvite] Block check error:", err);
-    return { success: false, error: "Failed to accept invite." };
-  }
-
-  const relationshipType: RelationshipType = pairing.relationship_type === "platonic" ? "platonic" : "romantic";
-
-  // Choose each person's assessment; the inviter's pinned one comes first.
-  let inviteeSessionId: string | null;
-  let inviterSessionId: string;
-  try {
-    inviteeSessionId = await findMatchSession(serviceClientForPairing, relationshipType, userId);
-    inviterSessionId =
-      (await findMatchSession(serviceClientForPairing, relationshipType, pairing.inviter_user_id, pairing.inviter_session_id)) ??
-      pairing.inviter_session_id;
-  } catch (err) {
-    console.error("[acceptInvite] Session error:", err);
-    return { success: false, error: "Failed to accept invite." };
-  }
-
-  if (!inviteeSessionId) {
-    return { success: false, error: "Complete your Compatibility Blueprint before accepting an invite." };
-  }
-
-  // Verify invitee has blueprint results
-  const inviteeResults = await getSessionResults(supabase, inviteeSessionId, userId);
-  if (!inviteeResults) {
-    return { success: false, error: "Your results are not ready. Please compute your blueprint first." };
-  }
-
-  // Read inviter's results from the pairing (stored at invite creation to avoid RLS issues)
-  let inviterResultsData = (pairing.alignment_results as Record<string, unknown> | null)?.inviter_results as {
-    sessionId: string;
-    userId: string;
-    categoryResults: BlueprintResults["categoryResults"];
-    overallScore: number;
-    overallConfidence: number;
-    completedAt: string;
-  } | undefined;
-
-  // Fallback: if inviter_results not embedded (old invite), query blueprint_results via service client
-  if (!inviterResultsData) {
-    console.log("[acceptInvite] No embedded inviter_results, falling back to service client query");
-    const { data: row, error: svcErr } = await serviceClientForPairing
-      .from("blueprint_results")
-      .select("session_id, user_id, category_results, overall_score, overall_confidence, created_at, updated_at")
-      .eq("session_id", pairing.inviter_session_id)
-      .eq("user_id", pairing.inviter_user_id)
-      .maybeSingle();
-    if (!svcErr && row) {
-      inviterResultsData = {
-        sessionId: row.session_id,
-        userId: row.user_id,
-        categoryResults: row.category_results as BlueprintResults["categoryResults"],
-        overallScore: row.overall_score,
-        overallConfidence: row.overall_confidence,
-        completedAt: row.updated_at ?? row.created_at,
-      };
-    }
-  }
-
-  if (!inviterResultsData) {
-    console.error("[acceptInvite] No inviter_results found in pairing or blueprint_results");
-    return { success: false, error: "The inviter's results are not available." };
-  }
-
-  console.log("[acceptInvite] Found inviter results in pairing, overall_score:", inviterResultsData.overallScore);
-
-  let inviterResults: BlueprintResults = {
-    sessionId: inviterResultsData.sessionId,
-    userId: inviterResultsData.userId,
-    categoryResults: inviterResultsData.categoryResults,
-    overallScore: inviterResultsData.overallScore,
-    overallConfidence: inviterResultsData.overallConfidence,
-    completedAt: inviterResultsData.completedAt,
-  };
-
-  if (inviterSessionId !== pairing.inviter_session_id) {
-    const other = await getSessionResults(serviceClientForPairing, inviterSessionId, pairing.inviter_user_id);
-    if (other) inviterResults = other;
-    else inviterSessionId = pairing.inviter_session_id;
-  }
-
-  let match;
-  try {
-    match = await computeMatch(
-      serviceClientForPairing,
-      relationshipType,
-      { userId: pairing.inviter_user_id, sessionId: inviterSessionId, results: inviterResults },
-      { userId, sessionId: inviteeSessionId, results: inviteeResults },
-    );
-  } catch (err) {
-    console.error("[acceptInvite] Match error:", err);
-    return { success: false, error: "Failed to accept invite." };
-  }
-
-  // Update pairing — use service client since invitee isn't in RLS policy yet
-  const serviceClientForUpdate = await createServiceClient();
-  const { error: updateError } = await serviceClientForUpdate
-    .from("pairings")
-    .update({
-      invitee_user_id: userId,
-      invitee_session_id: inviteeSessionId,
-      status: "completed",
-      alignment_results: match.alignment,
-    })
-    .eq("id", pairing.id);
-
-  if (updateError) {
-    console.error("Error updating pairing:", updateError);
-    return { success: false, error: "Failed to accept invite." };
-  }
-
-  // Best-effort: the pairing is accepted even if the report fails.
-  await saveMatchReport(serviceClientForUpdate, pairing.id, match);
-
-  await auditLog(supabase, userId, "pairing.accept", "pairings", pairing.id, {
-    invite_code: inviteCode,
-    overall_alignment: match.alignment.overallAlignment,
-  });
-  const pLabel = relationshipType === "platonic" ? "friend" : "partner";
-  await createNotification(
-    pairing.inviter_user_id,
-    "invite_accepted",
-    `${pLabel.charAt(0).toUpperCase() + pLabel.slice(1)} invite accepted`,
-    `Your ${pLabel} has accepted the invitation and your alignment report is ready.`,
-    { pairing_id: pairing.id, href: `/dashboard/pairings/${pairing.id}` },
-  );
-
-  return { success: true, pairingId: pairing.id };
+  const result = await removePairing(await createServiceClient(), auth.userId, pairingId);
+  return result.ok ? { success: true } : { success: false, error: result.error };
 }
 
 /**

@@ -24,18 +24,14 @@
 //   401 { "error": "..." }  missing or invalid token
 //   500 { "error": "..." }  server failure (never a raw DB error)
 //
-// Side effects (identical to sendConnectionRequest): insert a pending
-// connection_requests row, then an in-app notification to the TARGET
-// (type "connection_request") via create_notification_for_user RPC,
-// honoring the target's in-app notification preferences.
+// The steps live in src/lib/connections/requests.ts, shared with the web's
+// sendConnectionRequest: refuses blocked users and people already connected,
+// inserts a pending request (one per pair, migration 043), then notifies the
+// target (in-app + push, honouring their in-app preference).
 // ──────────────────────────────────────────────────────────────
 import { createServiceClient } from "@/lib/supabase/server";
-import {
-  authenticateRequest,
-  json,
-  optionsResponse,
-} from "@/lib/pairings/mobile-api";
-import { usersAreBlocked } from "@/lib/pairings/blocked";
+import { authenticateRequest, json, optionsResponse } from "@/lib/pairings/mobile-api";
+import { sendRequest } from "@/lib/connections/requests";
 
 export const runtime = "nodejs";
 
@@ -44,63 +40,15 @@ export async function OPTIONS() {
   return optionsResponse();
 }
 
-/**
- * Emit an in-app notification to another user. Mirrors the established
- * mobile-api notification pattern (notifyInviteAccepted): honor in-app
- * preferences, then send via the SECURITY DEFINER RPC
- * create_notification_for_user on the service client (service-role only
- * since migration 036). Non-fatal on error.
- */
-async function sendNotification(
-  service: Awaited<ReturnType<typeof createServiceClient>>,
-  targetUserId: string,
-  type: string,
-  title: string,
-  message: string,
-  data: Record<string, unknown>,
-): Promise<void> {
-  try {
-    const { data: prefs } = await service
-      .from("profiles")
-      .select("notification_preferences")
-      .eq("id", targetUserId)
-      .maybeSingle();
-    const inApp = (
-      prefs?.notification_preferences as
-        | { in_app?: Record<string, boolean> }
-        | null
-        | undefined
-    )?.in_app;
-    if (inApp && inApp[type] === false) return;
-    await service.rpc("create_notification_for_user", {
-      target_user_id: targetUserId,
-      notification_type: type,
-      notification_title: title,
-      notification_message: message,
-      notification_data: data,
-    });
-  } catch (err) {
-    console.error("[api/discover] Notification error:", err);
-  }
-}
-
-/**
- * POST /api/discover/requests — send a connection request to another user.
- */
+/** POST /api/discover/requests — send a connection request (shared with the web). */
 export async function POST(request: Request) {
-  // 1. Bearer-token authentication.
   const auth = await authenticateRequest(request);
   if (!auth.ok) return auth.response;
-  const { userId } = auth;
 
-  // 2. Parse the request body.
   let toUserId: unknown;
   let relationshipType: unknown;
   try {
-    const body = (await request.json()) as {
-      toUserId?: unknown;
-      relationshipType?: unknown;
-    };
+    const body = (await request.json()) as { toUserId?: unknown; relationshipType?: unknown };
     toUserId = body?.toUserId;
     relationshipType = body?.relationshipType;
   } catch {
@@ -110,84 +58,14 @@ export async function POST(request: Request) {
     return json({ error: "toUserId is required." }, 400);
   }
   const target = toUserId.trim();
-  // Reject non-UUID targets outright: `target` is interpolated into a raw
-  // PostgREST `.or()` filter string below (and passed to usersAreBlocked),
-  // where `%,.()*!` carry syntax meaning. The consumer contract says uuid;
-  // strict format validation here prevents filter-string injection.
+  // The id is interpolated into PostgREST filters; accept UUIDs only.
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target)) {
     return json({ error: "toUserId must be a valid UUID." }, 400);
   }
-  if (
-    relationshipType !== undefined &&
-    relationshipType !== "romantic" &&
-    relationshipType !== "platonic"
-  ) {
-    return json(
-      { error: "relationshipType must be 'romantic' or 'platonic'." },
-      400,
-    );
-  }
-  const relType = relationshipType === "platonic" ? "platonic" : "romantic";
-
-  // 3. Self-check.
-  if (target === userId) {
-    return json({ error: "You cannot connect with yourself." }, 400);
+  if (relationshipType !== undefined && relationshipType !== "romantic" && relationshipType !== "platonic") {
+    return json({ error: "relationshipType must be 'romantic' or 'platonic'." }, 400);
   }
 
-  // 4. Blocked-user enforcement (EITHER direction). The service client
-  //    bypasses RLS, so the route enforces blocking itself. Fail closed;
-  //    respond with generic copy so the caller can't learn a block exists.
-  const service = await createServiceClient();
-  let isBlocked: boolean;
-  try {
-    isBlocked = await usersAreBlocked(service, userId, target);
-  } catch (err) {
-    console.error("[api/discover/requests] Block check error:", err);
-    return json({ error: "Could not send request." }, 500);
-  }
-  if (isBlocked) {
-    return json({ error: "This user is no longer available." }, 400);
-  }
-
-  // 5. Duplicate pre-check (any pending row in EITHER direction).
-  const { data: existing } = await service
-    .from("connection_requests")
-    .select("id,status")
-    .or(
-      `and(from_user_id.eq.${userId},to_user_id.eq.${target}),and(from_user_id.eq.${target},to_user_id.eq.${userId})`,
-    )
-    .eq("status", "pending")
-    .maybeSingle();
-  if (existing) {
-    return json({ error: "A request is already pending." }, 400);
-  }
-
-  // 6. Insert the pending request (service client).
-  const { error } = await service.from("connection_requests").insert({
-    from_user_id: userId,
-    to_user_id: target,
-    relationship_type: relType,
-  });
-  if (error) {
-    console.error("[api/discover/requests] Insert error:", error.message);
-    return json({ error: "Could not send request." }, 500);
-  }
-
-  // 7. Notification to the target (best-effort, non-fatal).
-  const { data: profile } = await service
-    .from("profiles")
-    .select("display_name,full_name")
-    .eq("id", userId)
-    .maybeSingle();
-  const name = profile?.display_name ?? profile?.full_name ?? "Someone";
-  await sendNotification(
-    service,
-    target,
-    "connection_request",
-    "New connection request",
-    `${name} would like to connect with you.`,
-    { from_user_id: userId, href: "/dashboard/requests" },
-  );
-
-  return json({ success: true }, 200);
+  const result = await sendRequest(await createServiceClient(), auth.userId, target, relationshipType === "platonic" ? "platonic" : "romantic");
+  return result.ok ? json({ success: true }, 200) : json({ error: result.error }, result.status);
 }

@@ -1,11 +1,7 @@
 "use server";
 
 import { createClient, createServiceClient } from "@/lib/supabase/server";
-import { auditLog } from "@/lib/audit";
-import { usersAreBlocked } from "@/lib/pairings/blocked";
-import { createNotification } from "@/lib/notifications/actions";
-import { computeMatch, findMatchSession, saveMatchReport } from "@/lib/pairings/match";
-import type { BlueprintResults } from "@/lib/scoring/types";
+import { sendRequest, respondToRequest } from "./requests";
 import type { RelationshipType } from "@/types";
 
 type Result<T> = { success: boolean; error?: string } & T;
@@ -15,13 +11,6 @@ async function auth() {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   return user ? { supabase, userId: user.id } : null;
-}
-async function latestResults(client: Awaited<ReturnType<typeof createServiceClient>>, userId: string, mode: RelationshipType) {
-  const sessionId = await findMatchSession(client, mode, userId);
-  if (!sessionId) return null;
-  const { data } = await client.from("blueprint_results").select("session_id,user_id,category_results,overall_score,overall_confidence,created_at,updated_at").eq("session_id", sessionId).eq("user_id", userId).maybeSingle();
-  if (!data) return null;
-  return { sessionId: data.session_id, userId: data.user_id, categoryResults: data.category_results, overallScore: data.overall_score, overallConfidence: data.overall_confidence, completedAt: data.updated_at ?? data.created_at } as BlueprintResults;
 }
 
 export type DiscoverUser = { id: string; display_name: string; full_name: string; relationship_status: string | null; gender: "male" | "female" | "other" | null; age: number | null; avatar_url: string | null; bio: string | null; hasPending: boolean; incomingPending: boolean };
@@ -49,36 +38,10 @@ export async function discoverUsers(query = "", page = 0): Promise<Result<{ user
 }
 
 export async function sendConnectionRequest(toUserId: string, relationshipType: RelationshipType = "romantic"): Promise<Result<{}>> {
-  const a = await auth(); if (!a) return { success: false, error: "Not authenticated." }; if (toUserId === a.userId) return { success: false, error: "You cannot connect with yourself." };
-  // Strip characters with special meaning in PostgREST `.or()` filter syntax
-  // (`%,.()*!`) from the caller-supplied target id before it is interpolated
-  // into raw filter strings (usersAreBlocked, duplicate pre-check). The value
-  // is expected to be a UUID, which only contains hex + dashes — real
-  // requests pass through untouched; crafted values cannot alter query
-  // semantics. The DB's uuid-type column rejects anything that survives.
-  const safeTargetId = toUserId.replace(/[%,.()*!]/g, "");
-  const service = await createServiceClient();
-  // Blocked-user enforcement (Sprint 8 §7, migration 036). The service
-  // client bypasses RLS, so the action must enforce blocking itself. A
-  // block in EITHER direction prevents the request: respond with the
-  // same generic copy as an unavailable user so the caller can never
-  // learn a block exists. Fail closed on check error.
-  let isBlocked: boolean;
-  try {
-    isBlocked = await usersAreBlocked(service, a.userId, safeTargetId);
-  } catch (err) {
-    console.error("[connections] Block check error:", err);
-    return { success: false, error: "Could not send request." };
-  }
-  if (isBlocked) return { success: false, error: "This user is no longer available." };
-  const { data: existing } = await service.from("connection_requests").select("id,status").or(`and(from_user_id.eq.${a.userId},to_user_id.eq.${safeTargetId}),and(from_user_id.eq.${safeTargetId},to_user_id.eq.${a.userId})`).eq("status", "pending").maybeSingle();
-  if (existing) return { success: false, error: "A request is already pending." };
-  const { error } = await service.from("connection_requests").insert({ from_user_id: a.userId, to_user_id: safeTargetId, relationship_type: relationshipType });
-  if (error) return { success: false, error: error.message };
-  const { data: profile } = await service.from("profiles").select("display_name,full_name").eq("id", a.userId).maybeSingle();
-  const name = profile?.display_name ?? profile?.full_name ?? "Someone";
-  await createNotification(safeTargetId, "connection_request", "New connection request", `${name} would like to connect with you.`, { from_user_id: a.userId, href: "/dashboard/requests" });
-  return { success: true };
+  const a = await auth(); if (!a) return { success: false, error: "Not authenticated." };
+  // Shared with POST /api/discover/requests (./requests.ts).
+  const result = await sendRequest(await createServiceClient(), a.userId, toUserId, relationshipType === "platonic" ? "platonic" : "romantic");
+  return result.ok ? { success: true } : { success: false, error: result.error };
 }
 
 export async function getConnectionRequests(): Promise<Result<{ incoming: ConnectionRequest[]; outgoing: ConnectionRequest[]; unreadCount: number }>> {
@@ -93,56 +56,9 @@ export async function getConnectionRequests(): Promise<Result<{ incoming: Connec
 
 export async function respondToConnectionRequest(requestId: string, accept: boolean): Promise<Result<{ pairingId?: string }>> {
   const a = await auth(); if (!a) return { success: false, error: "Not authenticated." };
-  const service = await createServiceClient(); const { data: req } = await service.from("connection_requests").select("id,from_user_id,to_user_id,status,relationship_type").eq("id", requestId).eq("to_user_id", a.userId).single();
-  if (!req || req.status !== "pending") return { success: false, error: "Request not found or already handled." };
-  // Blocked-user enforcement (Sprint 8 §7, migration 036). The service
-  // client bypasses RLS, so the action must enforce blocking itself. A
-  // block in EITHER direction prevents the response — a blocked pair
-  // must not complete a connection through the accept path (and gets no
-  // further access, so decline is refused too). Respond with the same
-  // generic copy as an unavailable request so the caller can never
-  // learn a block exists. Fail closed on check error.
-  let isBlocked: boolean;
-  try {
-    isBlocked = await usersAreBlocked(service, a.userId, req.from_user_id);
-  } catch (err) {
-    console.error("[connections] Block check error:", err);
-    return { success: false, error: "Could not update request." };
-  }
-  if (isBlocked) return { success: false, error: "This request is no longer available." };
-  if (!accept) {
-    const { error } = await service.from("connection_requests").update({ status: "declined" }).eq("id", requestId);
-    return error ? { success: false, error: error.message } : { success: true };
-  }
-
-  // Everything that can fail runs before the request is marked accepted, so a
-  // failure never leaves an accepted request without a pairing.
-  const relationshipType: RelationshipType = req.relationship_type === "platonic" ? "platonic" : "romantic";
-  let fromResults, toResults, match;
-  try {
-    [fromResults, toResults] = await Promise.all([latestResults(service, req.from_user_id, relationshipType), latestResults(service, req.to_user_id, relationshipType)]);
-    if (!fromResults || !toResults) return { success: false, error: "Both users must have completed their Blueprint." };
-    match = await computeMatch(
-      service,
-      relationshipType,
-      { userId: req.from_user_id, sessionId: fromResults.sessionId, results: fromResults },
-      { userId: req.to_user_id, sessionId: toResults.sessionId, results: toResults },
-    );
-  } catch (err) {
-    console.error("[connections] Match error:", err);
-    return { success: false, error: "Could not update request." };
-  }
-  const { error } = await service.from("connection_requests").update({ status: "accepted" }).eq("id", requestId);
-  if (error) return { success: false, error: error.message };
-  const { data: pairing, error: pairingError } = await service.from("pairings").insert({ invite_code: crypto.randomUUID(), inviter_user_id: req.from_user_id, inviter_session_id: fromResults.sessionId, invitee_user_id: req.to_user_id, invitee_session_id: toResults.sessionId, status: "completed", relationship_type: relationshipType, alignment_results: match.alignment }).select("id").single();
-  if (pairingError || !pairing) return { success: false, error: pairingError?.message ?? "Failed to create pairing." };
-
-  // Best-effort: a report failure must not undo acceptance.
-  await saveMatchReport(service, pairing.id, match);
-
-  await auditLog(a.supabase, a.userId, "connection.accept", "pairings", pairing.id, { request_id: requestId });
-  await createNotification(req.from_user_id, "connection_accepted", "Connection accepted", "Your connection request was accepted. Your Alignment Match is ready.", { pairing_id: pairing.id, href: `/dashboard/pairings/${pairing.id}` });
-  return { success: true, pairingId: pairing.id };
+  // Shared with POST /api/discover/requests/respond (./requests.ts).
+  const result = await respondToRequest(await createServiceClient(), a.userId, requestId, accept);
+  return result.ok ? { success: true, ...(result.pairingId ? { pairingId: result.pairingId } : {}) } : { success: false, error: result.error };
 }
 
 export async function cancelConnectionRequest(requestId: string): Promise<Result<{}>> { const a = await auth(); if (!a) return { success: false, error: "Not authenticated." }; const { error } = await a.supabase.from("connection_requests").delete().eq("id", requestId).eq("from_user_id", a.userId); return error ? { success: false, error: error.message } : { success: true }; }

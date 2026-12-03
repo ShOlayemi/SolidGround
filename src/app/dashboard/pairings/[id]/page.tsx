@@ -22,6 +22,7 @@ import { partnerLabel } from "@/lib/mode";
 import { isPartnerDeletedPairing } from "@/lib/pairings/pairingDeleted";
 import { conflictText, isCurrentMatch } from "@/lib/pairings/display";
 import { ReportUserButton } from "@/components/trust/ReportUserButton";
+import { RemoveMatchButton } from "@/components/dashboard/RemoveMatchButton";
 
 interface ComparisonPageProps {
   params: Promise<{ id: string }>;
@@ -265,7 +266,8 @@ export default async function ComparisonPage({ params }: ComparisonPageProps) {
       </div>
 
       {/* ── Report ───────────────────────────────────────────── */}
-      <div className="mb-10 flex justify-end">
+      <div className="mb-10 flex flex-wrap items-start justify-end gap-6">
+        <RemoveMatchButton pairingId={id} partnerLabel={defaultPartnerLabel} />
         <ReportUserButton reportedUserId={reportedUserId} />
       </div>
 
