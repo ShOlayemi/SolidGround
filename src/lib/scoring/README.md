@@ -1,5 +1,32 @@
 # Compatibility Blueprint™ Scoring Engine
 
+## Blueprint version 2 (what the web shows)
+
+`profile.ts` builds one person's Blueprint from their answers (`buildBlueprintProfile`;
+`load-profile.ts` reads them with the user's own client). Nothing is stored: it is
+rebuilt on each view, so every user sees it straight away.
+
+- **Relationship skills score:** the average health (0–100) of the 12 skill
+  questions in `SKILL_QUESTIONS` (`pairings/matching-config.ts`). No score with
+  fewer than 6 answered. Skills at 75+ are strengths; at 25 or less, skills to work on.
+- **Preferences:** not scored. Clear answers (not neutral) are listed per category.
+- **Must-haves:** children wishes, parenting approach, requiring shared values or
+  faith, family of origin first. Shown as topics to discuss, never as penalties.
+  Friendships skip children, parenting and family-first.
+- **Coverage:** the share of this assessment's questions answered.
+
+The web pages, PDF report, AI insights (`ai/prompts.ts`, `MockProvider`) and the web
+coach context use this. Cached AI insights carry `relationshipReadiness.version`;
+older ones are regenerated.
+
+## Version 1 (stored, for the mobile app)
+
+Everything below describes the original engine. It still writes
+`blueprint_results`, which the shipped mobile app reads, and matches still pass
+its results through (`inviterScore`/`inviteeScore`). It treats preferences as
+better or worse and caps categories for personal choices, so the web no longer
+shows it. Remove it once the mobile app uses version 2.
+
 ## Architecture Overview
 
 The scoring engine transforms 88 assessment answers into structured, explainable compatibility metrics. It is entirely deterministic — no AI, no randomization, no external API calls.

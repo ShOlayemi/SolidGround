@@ -4,21 +4,22 @@ import { ChartContainer } from "@/components/dashboard/ChartContainer";
 import { CategoryBar } from "@/components/dashboard/CategoryBar";
 import { partnerLabel } from "@/lib/mode";
 import type { RelationshipType } from "@/types";
+import { STRENGTH_AT, STRUGGLE_AT } from "@/lib/scoring/profile";
 
 import type { Metadata } from "next";
 export const metadata: Metadata = {
   title: "Charts",
-  description: "Visual breakdown of your compatibility scores.",
+  description: "Visual breakdown of your relationship skills.",
 };
 
 export default async function ChartsPage() {
-  let latestResults: Awaited<ReturnType<typeof getDashboardData>>["latestResults"] = null;
+  let blueprint: Awaited<ReturnType<typeof getDashboardData>>["blueprint"] = null;
   let error = false;
   let mode: RelationshipType | undefined = undefined;
 
   try {
     const data = await getDashboardData();
-    latestResults = data.latestResults;
+    blueprint = data.blueprint;
     mode = data.completedSession?.mode ?? data.activeSession?.mode;
   } catch {
     error = true;
@@ -26,17 +27,15 @@ export default async function ChartsPage() {
 
   const pLabel = partnerLabel(mode);
 
-  if (error || !latestResults) {
+  if (error || !blueprint) {
     return <Empty error={error} />;
   }
 
-  const categories = [...latestResults.categoryResults].sort(
-    (a, b) => b.score - a.score,
-  );
-  const high = categories.filter((c) => c.score >= 70).length;
-  const mid = categories.filter((c) => c.score >= 40 && c.score < 70).length;
-  const low = categories.filter((c) => c.score < 40).length;
-  const total = categories.length || 1;
+  const skills = [...blueprint.skills.items].sort((a, b) => b.health - a.health || a.label.localeCompare(b.label));
+  const high = skills.filter((s) => s.health >= STRENGTH_AT).length;
+  const low = skills.filter((s) => s.health <= STRUGGLE_AT).length;
+  const mid = skills.length - high - low;
+  const total = skills.length || 1;
 
   return (
     <div className="max-w-[1200px]">
@@ -45,30 +44,26 @@ export default async function ChartsPage() {
           Charts
         </h1>
         <p className="mt-2 text-text-secondary">
-          Patterns across your compatibility profile.
+          Your relationship skills. Preferences aren&apos;t scored, so they aren&apos;t charted.
         </p>
       </header>
 
       <div className="grid gap-6 lg:grid-cols-2">
         <ChartContainer
-          title="Category Distribution"
-          description="Your strongest and developing areas, ranked."
+          title="Relationship Skills"
+          description="How healthy each habit is, from your answers."
         >
           <div className="space-y-5">
-            {categories.map((c) => (
-              <CategoryBar
-                key={c.category}
-                label={c.label}
-                score={c.score}
-              />
+            {skills.map((s) => (
+              <CategoryBar key={s.questionId} label={s.label} score={s.health} />
             ))}
           </div>
         </ChartContainer>
 
         <div className="space-y-6">
           <ChartContainer
-            title="Score Breakdown"
-            description="Categories grouped by score range."
+            title="Skills Breakdown"
+            description="Skills grouped by how you answered."
           >
             <div className="space-y-4">
               <div className="flex h-4 overflow-hidden rounded-full bg-slate-100">
@@ -86,9 +81,9 @@ export default async function ChartsPage() {
                 />
               </div>
               <div className="grid grid-cols-3 gap-2 text-xs text-text-secondary">
-                <span>High · {high}</span>
-                <span>Moderate · {mid}</span>
-                <span>Developing · {low}</span>
+                <span>Strengths · {high}</span>
+                <span>In between · {mid}</span>
+                <span>To work on · {low}</span>
               </div>
             </div>
           </ChartContainer>

@@ -1,5 +1,6 @@
 import { createClient } from "@/lib/supabase/server";
 import type { BlueprintResults } from "@/lib/scoring/types";
+import { loadBlueprintProfile } from "@/lib/scoring/load-profile";
 import type { AlignmentResults, ComparisonReport, RelationshipType } from "@/types";
 
 export async function reportContext() {
@@ -8,10 +9,11 @@ export async function reportContext() {
   if (!user) return null;
   const { data: profile } = await supabase.from("profiles").select("display_name, full_name").eq("id", user.id).maybeSingle();
   const { data: session } = await supabase.from("assessment_sessions").select("id, status, mode").eq("user_id", user.id).eq("status", "completed").order("created_at", { ascending: false }).limit(1).maybeSingle();
-  if (!session) return { supabase, userId: user.id, name: profile?.display_name ?? profile?.full_name ?? "Your profile", results: null, mode: undefined as RelationshipType | undefined };
+  if (!session) return { supabase, userId: user.id, name: profile?.display_name ?? profile?.full_name ?? "Your profile", results: null, blueprint: null, mode: undefined as RelationshipType | undefined };
   const { data: row } = await supabase.from("blueprint_results").select("session_id, user_id, category_results, overall_score, overall_confidence, created_at, updated_at").eq("session_id", session.id).eq("user_id", user.id).maybeSingle();
   const results: BlueprintResults | null = row ? { sessionId: row.session_id, userId: row.user_id, categoryResults: row.category_results, overallScore: row.overall_score, overallConfidence: row.overall_confidence, completedAt: row.updated_at ?? row.created_at } : null;
-  return { supabase, userId: user.id, name: profile?.display_name ?? profile?.full_name ?? "Your profile", sessionId: session.id, results, mode: session.mode as RelationshipType | undefined };
+  const blueprint = await loadBlueprintProfile(supabase, session.id, user.id);
+  return { supabase, userId: user.id, name: profile?.display_name ?? profile?.full_name ?? "Your profile", sessionId: session.id, results, blueprint, mode: session.mode as RelationshipType | undefined };
 }
 export async function comparisonContext(pairingId: string) {
   const ctx = await reportContext();

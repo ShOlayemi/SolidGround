@@ -60,7 +60,7 @@ export const PRIVACY_CATEGORIES: PrivacyCategory[] = [
     title: "Your Compatibility Blueprint™",
     labels: ["private"],
     icon: "file",
-    copy: "Your Blueprint answers and results are stored privately and only you can see them. When you connect with a partner, a comparison report is generated from both of your results, and that report — the alignment percentage and category-by-category comparison — is visible to both of you. Your raw answers and individual results are never shown to your partner.",
+    copy: "Your Blueprint answers and results are stored privately and only you can see them. When you connect with a partner, a comparison report is generated from both of your results, and that report — the alignment percentage and category-by-category comparison — is visible to both of you. Your raw answers and individual results are never shown to your partner. If you mark topics as most important, matches count them more, combined with your partner's choices; your partner never sees which topics you picked.",
   },
   {
     id: "coach",

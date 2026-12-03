@@ -29,8 +29,7 @@ import {
   type CoachBlueprintContextPayload,
   type CoachChatHistoryItem,
 } from "@/lib/ai/coach-prompt";
-import { getQuestionById } from "@/lib/assessment/questions";
-import type { CategoryResult } from "@/lib/scoring/types";
+import { loadBlueprintProfile } from "@/lib/scoring/load-profile";
 
 // ── Types ─────────────────────────────────────────────────────
 
@@ -132,11 +131,10 @@ async function getOwnedConversation(
 
 /**
  * Build the compact Blueprint context for the coach from the user's
- * latest completed assessment (relationship mode) and its
- * blueprint_results row. Deliberately minimal — top strengths, areas
- * to explore (question-level, ranked) and per-domain snippets only;
- * never answers, reflections, or the full results row. Returns null
- * when the user has no completed assessment or no results row yet (a
+ * latest completed assessment, using the version 2 Blueprint: skill
+ * strengths, skills to work on and must-haves, plus the skills score as the
+ * only domain score. Preferences are never sent as scores. Never answers or
+ * reflections. Returns null when there is no completed assessment (a
  * context-read problem must never block a conversation).
  */
 async function fetchBlueprintContext(
@@ -157,61 +155,21 @@ async function fetchBlueprintContext(
   }
   if (!session) return null;
 
-  const { data: row, error: resultsError } = await supabase
-    .from("blueprint_results")
-    .select("category_results")
-    .eq("session_id", session.id)
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (resultsError) {
-    console.warn("[coach] Blueprint context results lookup failed:", resultsError.message);
-    return null;
-  }
-  const categoryResults = row?.category_results as CategoryResult[] | undefined;
-  if (!categoryResults || categoryResults.length === 0) return null;
+  const profile = await loadBlueprintProfile(supabase, session.id, userId);
+  if (!profile) return null;
 
-  // Question-level strengths/areas, ranked deterministically.
-  const strengthItems: Array<{ category: string; label: string; questionText: string; score: number }> = [];
-  const areaItems: Array<{ category: string; label: string; questionText: string; score: number }> = [];
-  for (const cr of categoryResults) {
-    for (const qId of cr.strengths ?? []) {
-      strengthItems.push({
-        category: cr.category,
-        label: cr.label,
-        questionText: getQuestionById(qId)?.text ?? "",
-        score: cr.questionScores?.[qId] ?? 0,
-      });
-    }
-    for (const qId of cr.growthAreas ?? []) {
-      areaItems.push({
-        category: cr.category,
-        label: cr.label,
-        questionText: getQuestionById(qId)?.text ?? "",
-        score: cr.questionScores?.[qId] ?? 0,
-      });
-    }
-  }
-  strengthItems.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
-  areaItems.sort((a, b) => a.score - b.score || a.label.localeCompare(b.label));
-
+  const item = (questionId: string, label: string) => ({ category: questionId.replace(/_d+$/, ""), label, questionText: label });
   return {
-    relationshipMode: session.mode === "platonic" ? "platonic" : "romantic",
-    topStrengths: strengthItems.slice(0, BLUEPRINT_CONTEXT_ITEM_LIMIT).map((item) => ({
-      category: item.category,
-      label: item.label,
-      questionText: item.questionText,
-    })),
-    areasToExplore: areaItems.slice(0, BLUEPRINT_CONTEXT_ITEM_LIMIT).map((item) => ({
-      category: item.category,
-      label: item.label,
-      questionText: item.questionText,
-    })),
-    domainSnippets: categoryResults.map((cr) => ({
-      category: cr.category,
-      label: cr.label,
-      score: cr.score,
-      ...(cr.dealBreakerTriggered ? { dealBreakerTriggered: true } : {}),
-    })),
+    relationshipMode: profile.mode,
+    topStrengths: profile.skills.strengths.slice(0, BLUEPRINT_CONTEXT_ITEM_LIMIT).map((s) => item(s.questionId, s.label)),
+    areasToExplore: [
+      ...profile.skills.growth.map((s) => item(s.questionId, s.label)),
+      ...profile.mustHaves.map((m) => ({ category: "must_have", label: "Must-have", questionText: m.text })),
+    ].slice(0, BLUEPRINT_CONTEXT_ITEM_LIMIT),
+    domainSnippets:
+      profile.skills.score === null
+        ? []
+        : [{ category: "relationship_skills", label: "Relationship skills", score: profile.skills.score }],
   };
 }
 

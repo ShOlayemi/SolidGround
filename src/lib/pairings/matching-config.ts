@@ -4,8 +4,17 @@
 // How each assessment question counts when two people are compared. Anything
 // not listed here is a preference: closer answers score higher.
 
-/** Stored with every match so old scores can be told apart from new ones. */
-export const MATCH_VERSION = 2;
+/**
+ * Stored with every match so old scores can be told apart from new ones.
+ * 2: answers compared question by question. 3: plus each person's priorities.
+ */
+export const MATCH_VERSION = 3;
+
+/** Most topics one person can mark as very important. */
+export const MAX_PRIORITIES = 3;
+
+/** How much more a topic counts when one person marks it very important. */
+export const PRIORITY_MULTIPLIER = 2;
 
 /** Below this share of questions answered by BOTH people there is no score. */
 export const MIN_COVERAGE = 70;

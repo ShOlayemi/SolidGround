@@ -138,7 +138,10 @@ export interface DashboardData {
   activeSession: AssessmentSession | null;
   completedSession: AssessmentSession | null;
   assessmentProgress: AssessmentProgress | null;
+  /** Stored version 1 scores; kept for the mobile app. */
   latestResults: BlueprintResults | null;
+  /** Version 2 Blueprint for the web, built from the answers. */
+  blueprint: import("@/lib/scoring/profile").BlueprintProfile | null;
 }
 
 // ── Assessment Types ──────────────────────────────────────────
@@ -365,6 +368,8 @@ export interface AIInsights {
     summary: string;
     strengths: string[];
     areas_to_develop: string[];
+    /** 2 when written from a version 2 Blueprint; older cached insights are regenerated. */
+    version?: number;
   };
   generatedAt?: string;
 }

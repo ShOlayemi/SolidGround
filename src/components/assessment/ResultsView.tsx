@@ -3,176 +3,68 @@
 // ──────────────────────────────────────────────────────────────
 // SolidGround AI — Results View (client component)
 // ──────────────────────────────────────────────────────────────
+// Blueprint version 2: a relationship skills score, must-haves and a
+// preference profile. Preferences are not scored.
 
 import { useState, useCallback, useEffect } from "react";
 import Link from "next/link";
-import type { BlueprintResults, CategoryResult } from "@/lib/scoring/types";
-import { getQuestionById, CATEGORY_LABELS } from "@/lib/assessment/questions";
+import type { BlueprintProfile } from "@/lib/scoring/profile";
 import type { AssessmentCategory, RelationshipType } from "@/types";
 import type { PairingWithNames, AIInsights } from "@/types";
-import { ScoreRing } from "./ScoreRing";
-import { CategoryCard } from "./CategoryCard";
 import { Button } from "@/components/ui/Button";
 import { createInvite } from "@/lib/pairings/actions";
 import { trackEvent } from "@/lib/analytics/events";
 import { AIInsightsSection } from "./AIInsightsSection";
-import { getScoreBand, SCORE_BANDS } from "@/lib/scoring/scoring-config";
-import { UpgradePrompt } from "@/components/billing/UpgradePrompt";
 import { partnerLabel } from "@/lib/mode";
+import { MustHavesList, PreferenceProfile, SkillLists, SkillsSummary } from "./BlueprintProfileSections";
+import { MatchPrioritiesPicker } from "./MatchPrioritiesPicker";
 
 interface ResultsViewProps {
-  results: BlueprintResults;
+  profile: BlueprintProfile;
   sessionId: string;
   pairings?: PairingWithNames[];
   insights: AIInsights | null;
   canGenerate?: boolean;
   mode?: RelationshipType;
+  priorities: AssessmentCategory[];
 }
 
-interface QuestionScoreDisplay {
-  questionId: string;
-  questionText: string;
-  score: number;
-  categoryId: string;
-  categoryLabel: string;
-}
-
-function buildQuestionScoreList(
-  categoryResults: CategoryResult[],
-  filter: "strengths" | "growth",
-): QuestionScoreDisplay[] {
-  const items: QuestionScoreDisplay[] = [];
-
-  for (const cr of categoryResults) {
-    const ids = filter === "strengths" ? cr.strengths : cr.growthAreas;
-    for (const qId of ids) {
-      const question = getQuestionById(qId);
-      const score = cr.questionScores[qId] ?? 0;
-      items.push({
-        questionId: qId,
-        questionText: question?.text ?? `Question ${qId}`,
-        score,
-        categoryId: cr.category,
-        categoryLabel: cr.label,
-      });
-    }
-  }
-
-  // Sort by score descending for strengths, ascending for growth
-  items.sort((a, b) =>
-    filter === "strengths" ? b.score - a.score : a.score - b.score,
-  );
-  return items;
-}
-
-function scoreColor(score: number): string {
-  if (score >= 70) return "var(--color-score-strong)";
-  if (score >= 45) return "var(--color-score-developing)";
-  return "var(--color-score-attention)";
-}
-
-export function ResultsView({ results, sessionId, pairings, insights, canGenerate = true, mode }: ResultsViewProps) {
-  const { overallScore, overallConfidence, categoryResults, completedAt } =
-    results;
-  const pLabel = partnerLabel(mode);
+export function ResultsView({ profile, sessionId, pairings, insights, canGenerate = true, mode, priorities }: ResultsViewProps) {
   useEffect(() => { trackEvent("report_viewed", { report_type: "blueprint" }); }, []);
-  const strengths = buildQuestionScoreList(categoryResults, "strengths");
-  const growthAreas = buildQuestionScoreList(categoryResults, "growth");
 
-  const completedDate = completedAt
-    ? new Date(completedAt).toLocaleDateString("en-US", {
-        year: "numeric",
-        month: "long",
-        day: "numeric",
-      })
+  const completedDate = profile.completedAt
+    ? new Date(profile.completedAt).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" })
     : null;
 
   return (
     <div className="max-w-[960px] mx-auto py-8 md:py-12 px-4">
-      {/* ── Hero Section ──────────────────────────────────── */}
       <section className="text-center mb-16">
         <h1 className="text-[32px] md:text-[40px] leading-[1.15] font-semibold tracking-tight text-solid-text mb-2">
-          Your Compatibility Blueprint
+          Your {mode === "platonic" ? "Friendship" : "Compatibility"} Blueprint
         </h1>
-        {completedDate && (
-          <p className="text-[15px] text-solid-text-secondary mb-10">
-            Completed {completedDate}
-          </p>
-        )}
-
-        <div className="flex justify-center">
-          <ScoreRing
-            score={overallScore}
-            confidence={overallConfidence}
-            size="lg"
-            label="overall"
-          />
-        </div>
+        {completedDate && <p className="text-[15px] text-solid-text-secondary mb-10">Completed {completedDate}</p>}
+        <SkillsSummary profile={profile} />
       </section>
 
-      {/* ── Category Breakdown ────────────────────────────── */}
+      <section className="mb-16 space-y-4">
+        <SkillLists profile={profile} />
+        <MustHavesList profile={profile} />
+      </section>
+
       <section className="mb-16">
-        <h2 className="text-[22px] font-semibold tracking-tight text-solid-text mb-8">
-          Category Breakdown
-        </h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {categoryResults.map((cr) => (
-            <CategoryCard key={cr.category} result={cr} />
-          ))}
-        </div>
-        <details className="mt-5 rounded-xl border border-solid-border bg-solid-surface px-5 py-4 text-sm text-solid-text-secondary">
-          <summary className="cursor-pointer font-medium text-solid-text">What do these scores mean?</summary>
-          <div className="mt-3 space-y-2">{SCORE_BANDS.map((band) => <p key={band.label}><strong className="text-solid-text">{band.min}–{band.max}: {band.label}</strong> — {band.description}</p>)}</div>
-        </details>
+        <h2 className="text-[22px] font-semibold tracking-tight text-solid-text mb-2">Your preferences</h2>
+        <p className="text-[15px] text-solid-text-secondary mb-8">
+          Where you lean on each topic. A match compares these with the other person&apos;s answers.
+        </p>
+        <PreferenceProfile profile={profile} />
       </section>
 
-      {/* ── Strengths Section ─────────────────────────────── */}
-      {strengths.length > 0 && (
-        <section className="mb-16">
-          <h2 className="text-[22px] font-semibold tracking-tight text-solid-text mb-6">
-            Your Strengths
-          </h2>
-          <p className="text-[15px] text-solid-text-secondary mb-8">
-            Areas where you scored highly; these are your relationship
-            superpowers.
-          </p>
-          <QuestionList items={strengths} type="strength" />
-        </section>
-      )}
+      <section className="mb-16">
+        <MatchPrioritiesPicker initial={priorities} mode={mode} />
+      </section>
 
-      {/* ── Growth Areas Section ──────────────────────────── */}
-      {growthAreas.length > 0 && (
-        <section className="mb-16">
-          <h2 className="text-[22px] font-semibold tracking-tight text-solid-text mb-6">
-            Growth Areas
-          </h2>
-          <p className="text-[15px] text-solid-text-secondary mb-8">
-            Areas with room for reflection and development. Growth isn&apos;t a
-            weakness, it&apos;s awareness.
-          </p>
-          <QuestionList items={growthAreas} type="growth" />
-        </section>
-      )}
+      <AIInsightsSection sessionId={sessionId} initialInsights={insights} canGenerate={canGenerate} mode={mode} />
 
-      {/* ── Empty state for both ──────────────────────────── */}
-      {strengths.length === 0 && growthAreas.length === 0 && (
-        <section className="mb-16 text-center py-12">
-          <p className="text-[16px] text-solid-text-secondary">
-            Your results are balanced across all categories. This suggests a
-            well-rounded compatibility profile.
-          </p>
-        </section>
-      )}
-
-      {/* ── AI-Powered Insights ────────────────────────────── */}
-      <AIInsightsSection
-        sessionId={sessionId}
-        initialInsights={insights}
-        canGenerate={canGenerate}
-        mode={mode}
-      />
-
-      {/* ── What's Next ───────────────────────────────────── */}
       <WhatNextSection sessionId={sessionId} pairings={pairings ?? []} mode={mode} />
     </div>
   );
@@ -340,56 +232,5 @@ function WhatNextSection({
         </Link>
       </div>
     </section>
-  );
-}
-
-/* ── Question List Sub-component ─────────────────────────── */
-
-function QuestionList({
-  items,
-  type,
-}: {
-  items: QuestionScoreDisplay[];
-  type: "strength" | "growth";
-}) {
-  // Group by category
-  const grouped = new Map<string, QuestionScoreDisplay[]>();
-  for (const item of items) {
-    const existing = grouped.get(item.categoryId);
-    if (existing) {
-      existing.push(item);
-    } else {
-      grouped.set(item.categoryId, [item]);
-    }
-  }
-
-  return (
-    <div className="space-y-6">
-      {Array.from(grouped.entries()).map(([categoryId, qs]) => (
-        <div key={categoryId}>
-          <h3 className="text-[14px] font-semibold text-solid-text mb-3">
-            {CATEGORY_LABELS[categoryId as AssessmentCategory] ?? categoryId}
-          </h3>
-          <div className="space-y-2">
-            {qs.map((item) => (
-              <div
-                key={item.questionId}
-                className="flex items-start justify-between gap-4 bg-solid-surface border border-solid-border rounded-lg p-4"
-              >
-                <p className="text-[14px] text-solid-text-secondary leading-relaxed flex-1 min-w-0">
-                  {item.questionText}
-                </p>
-                <span
-                  className="text-[14px] font-semibold shrink-0"
-                  style={{ color: scoreColor(item.score) }}
-                >
-                  {item.score}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      ))}
-    </div>
   );
 }

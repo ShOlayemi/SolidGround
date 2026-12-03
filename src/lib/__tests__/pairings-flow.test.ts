@@ -20,6 +20,7 @@ import {
 } from "@/lib/pairings/actions";
 import { makeAnswerRows, makeBlueprintResults, type AnswerSet } from "./helpers/blueprintFixture";
 import { NOT_ENOUGH_ANSWERS } from "@/lib/pairings/match";
+import { MATCH_VERSION } from "@/lib/pairings/matching-config";
 import type { AssessmentCategory } from "@/types";
 import type { BlueprintResults } from "@/lib/scoring/types";
 
@@ -186,7 +187,7 @@ describe("pairings flow", () => {
     expect(reports[0].category_comparisons).toHaveLength(12);
     expect(reports[0].overall_compatibility).toBe(44); // opposite wishes about children
     expect(reports[0].potential_conflicts).toHaveLength(1);
-    expect(pairing.alignment_results).toMatchObject({ version: 2, overallAlignment: 44, coverage: 100 });
+    expect(pairing.alignment_results).toMatchObject({ version: MATCH_VERSION, overallAlignment: 44, coverage: 100 });
 
     // Inviter notified via RPC (cross-user notification)
     const notificationCall = mockSupabase.rpcCalls.find(
@@ -327,7 +328,7 @@ describe("pairings flow", () => {
     expect((await getMyPairings()).pairings?.[0].alignment_results?.overallAlignment).toBe(98);
 
     expect((await refreshReport(pairingId!)).success).toBe(true);
-    expect(mockSupabase.tables.pairings[0].alignment_results).toMatchObject({ version: 2, overallAlignment: 44 });
+    expect(mockSupabase.tables.pairings[0].alignment_results).toMatchObject({ version: MATCH_VERSION, overallAlignment: 44 });
   });
 
   it("skips children in friendships", async () => {

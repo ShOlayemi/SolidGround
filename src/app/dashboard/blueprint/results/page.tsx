@@ -4,7 +4,6 @@
 
 import { redirect } from "next/navigation";
 import Link from "next/link";
-import { getSession } from "@/lib/auth/actions";
 import { getResults } from "@/lib/scoring/actions";
 import { getMyPairings } from "@/lib/pairings/actions";
 import { getAIInsights } from "@/lib/ai/actions";
@@ -13,6 +12,9 @@ import { ResultsView } from "@/components/assessment/ResultsView";
 import { NPSSurveyLazy } from "@/components/feedback/NPSSurveyLazy";
 import { Button } from "@/components/ui/Button";
 import type { AIInsights, RelationshipType } from "@/types";
+import { createClient } from "@/lib/supabase/server";
+import { loadBlueprintProfile } from "@/lib/scoring/load-profile";
+import { getMyMatchPriorities } from "@/lib/pairings/priority-actions";
 import { checkAccess } from "@/lib/billing/middleware";
 
 interface ResultsPageProps {
@@ -82,27 +84,28 @@ export default async function ResultsPage({ searchParams }: ResultsPageProps) {
     );
   }
 
-  // Resolve mode from the assessment session
-  let mode: RelationshipType | undefined = undefined;
-  try {
-    const session = await getSession();
-    if (session) {
-      const { createClient } = await import("@/lib/supabase/server");
-      const supabase = await createClient();
-      const { data: sess } = await supabase
-        .from("assessment_sessions")
-        .select("mode")
-        .eq("id", sessionId)
-        .maybeSingle();
-      mode = sess?.mode ?? undefined;
-    }
-  } catch { /* mode will be undefined */ }
+  // Version 2 Blueprint from the answers; the stored scores are kept for the mobile app.
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) redirect("/login");
+  const profile = await loadBlueprintProfile(supabase, sessionId, user.id);
+  if (!profile) {
+    return (
+      <div className="max-w-[640px] mx-auto py-20 px-4 text-center">
+        <h1 className="text-[24px] font-semibold text-solid-text mb-3">Results unavailable</h1>
+        <p className="text-[15px] text-solid-text-secondary mb-6">Something went wrong loading your results.</p>
+        <Link href="/dashboard/blueprint"><Button variant="filled" size="md">Go to Blueprint</Button></Link>
+      </div>
+    );
+  }
+  const mode: RelationshipType = profile.mode;
 
   // Success — fetch pairings & AI insights in parallel
   const access = await checkAccess("aiInsightCount");
-  const [pairingsResult, insightsResult] = await Promise.all([
+  const [pairingsResult, insightsResult, prioritiesResult] = await Promise.all([
     getMyPairings(),
     access.allowed ? getAIInsights(sessionId) : Promise.resolve({ success: false as const }),
+    getMyMatchPriorities(),
   ]);
 
   // ResultsView is a client component and only checks that a match exists, so
@@ -117,15 +120,12 @@ export default async function ResultsPage({ searchParams }: ResultsPageProps) {
       : null;
 
   // NPS survey — prompted once, right after assessment completion
-  const userSession = await getSession();
-  const npsEligibility = userSession
-    ? await getNPSEligibility(userSession.user.id)
-    : null;
+  const npsEligibility = await getNPSEligibility(user.id);
   const npsSurvey =
-    userSession && npsEligibility?.success && npsEligibility.eligible ? (
+    npsEligibility?.success && npsEligibility.eligible ? (
       <div className="mx-auto mt-10 w-full max-w-[760px] px-4 pb-8">
         <NPSSurveyLazy
-          userId={userSession.user.id}
+          userId={user.id}
           eligible={true}
           source="assessment"
         />
@@ -134,7 +134,7 @@ export default async function ResultsPage({ searchParams }: ResultsPageProps) {
 
   return (
     <>
-      <ResultsView results={result.results!} sessionId={sessionId} pairings={pairings} insights={insights} canGenerate={access.allowed} mode={mode} />
+      <ResultsView profile={profile} priorities={prioritiesResult.categories} sessionId={sessionId} pairings={pairings} insights={insights} canGenerate={access.allowed} mode={mode} />
       {npsSurvey}
     </>
   );

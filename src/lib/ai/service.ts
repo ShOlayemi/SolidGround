@@ -8,7 +8,9 @@
 
 import OpenAI from "openai";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { BlueprintResults } from "@/lib/scoring/types";
+import type { BlueprintProfile } from "@/lib/scoring/profile";
+import { loadBlueprintProfile } from "@/lib/scoring/load-profile";
+import { readinessLevel } from "./prompts";
 import type { AIInsights, RelationshipType } from "@/types";
 import { createClient } from "@/lib/supabase/server";
 import { aiProvider } from "./providerFactory";
@@ -28,62 +30,54 @@ export function getOpenAI(): OpenAI {
 // ── Fallback insights (returned on error) ──────────────────────
 // Used by OpenAIProvider when the API call fails.
 
-export function fallbackInsights(sessionId: string, results: BlueprintResults, relationshipType: RelationshipType = "romantic"): AIInsights {
+/** Stored in relationship_readiness so insights written from version 1 scores are regenerated. */
+export const INSIGHTS_VERSION = 2;
+
+export function fallbackInsights(sessionId: string, profile: BlueprintProfile, relationshipType: RelationshipType = "romantic"): AIInsights {
   const friend = relationshipType === "platonic";
   const noun = friend ? "friendship" : "relationship";
   const person = friend ? "friend" : "partner";
-  const topCategory = results.categoryResults.reduce((best, curr) =>
-    curr.score > best.score ? curr : best,
-    results.categoryResults[0],
-  );
-
-  const lowCategory = results.categoryResults.reduce((worst, curr) =>
-    curr.score < worst.score ? curr : worst,
-    results.categoryResults[0],
-  );
+  const { score, strengths, growth } = profile.skills;
+  const top = strengths[0]?.label;
+  const low = growth[0]?.label;
+  const level = readinessLevel(score);
 
   return {
     sessionId,
-    blueprintSummary: `Your ${friend ? "Friendship Blueprint" : "Compatibility Blueprint™"} assessment shows an overall score of ${results.overallScore}/100. Your strongest dimension is ${topCategory.label} at ${topCategory.score}/100, which suggests this area is a core strength in how you approach ${noun}s. The area with the most room for growth is ${lowCategory.label} at ${lowCategory.score}/100.
+    blueprintSummary: `${score === null ? "There aren't enough answers yet for a relationship skills score." : `Your relationship skills score is ${score}/100.`}${top ? ` A clear strength is ${top.toLowerCase()}.` : ""}${low ? ` A skill worth working on is ${low.toLowerCase()}.` : ""}
 
-Your results span 12 key ${noun} dimensions and reflect your unique perspectives on values, communication, lifestyle, and more. These insights are a starting point for self-reflection, not a judgment.
+Your preferences aren't scored, because there are no right answers to them. ${profile.mustHaves.length ? `You named ${profile.mustHaves.length} must-have${profile.mustHaves.length === 1 ? "" : "s"}, which are worth talking about early with a ${person}.` : "These insights are a starting point for self-reflection, not a judgment."}
 
-AI-powered insights are temporarily unavailable. The summary above is based on your raw assessment scores. Please try generating AI insights again later.`,
+AI-powered insights are temporarily unavailable. The summary above is based on your answers. Please try generating AI insights again later.`,
     personalStrengths: [
-      `Strong performance in ${topCategory.label} (${topCategory.score}/100)`,
+      ...strengths.slice(0, 3).map((s) => s.label),
       "Self-awareness demonstrated through completing the full assessment",
-      "Willingness to engage in structured relationship reflection",
-      "Honest self-assessment across 12 relationship dimensions",
-      "Commitment to understanding your relationship compatibility profile",
+      `Willingness to engage in structured ${noun} reflection`,
     ],
     growthOpportunities: [
-      `${lowCategory.label} shows room for reflection and growth (${lowCategory.score}/100)`,
-      "Consider exploring how your responses vary across different relationship contexts",
-      `${person[0].toUpperCase() + person.slice(1)} comparison (Alignment Match™) can reveal blind spots you may not see alone`,
+      ...growth.slice(0, 2).map((s) => s.label),
+      `${person[0].toUpperCase() + person.slice(1)} comparison (Alignment Match™) can show where your preferences differ`,
     ],
     reflectionQuestions: [
-      `What surprised you most about your ${topCategory.label} results?`,
-      `How do your ${lowCategory.label} responses reflect your past ${noun} experiences?`,
-      `Which category do you think a ${person} would rate you differently on?`,
+      top ? `When has ${top.toLowerCase()} helped you in a past ${noun}?` : `Which of your ${noun} habits are you proudest of?`,
+      low ? `What makes ${low.toLowerCase()} hard for you?` : "Which skill would you most like to strengthen this year?",
+      `Which of your must-haves would you raise first with a ${person}?`,
       "What's one pattern you noticed across all your responses?",
-      "If you retook this in a year, which scores would you most want to see change?",
+      "If you retook this in a year, which answers would you most want to change?",
     ],
     communicationRecommendations: [
       `Use 'I feel' statements when discussing sensitive topics with a ${person}`,
-      "Practice active listening by summarizing what your partner said before responding",
+      `Practice active listening by summarizing what a ${person} said before responding`,
       "Schedule regular check-ins rather than waiting for issues to surface",
     ],
     relationshipReadiness: {
-      level: results.overallScore >= 70 ? "High" : results.overallScore >= 45 ? "Moderate" : "Developing",
-      summary: `Based on an overall score of ${results.overallScore}/100, you show ${results.overallScore >= 70 ? "strong" : results.overallScore >= 45 ? "moderate" : "developing"} readiness for a ${friend ? "strong friendship foundation" : "serious relationship"}.`,
-      strengths: [
-        `${topCategory.label} awareness (${topCategory.score}/100)`,
-        "Completion of structured self-assessment",
-      ],
-      areas_to_develop: [
-        `${lowCategory.label} exploration (${lowCategory.score}/100)`,
-        "Continued self-reflection and growth",
-      ],
+      level,
+      summary: score === null
+        ? "There isn't enough data yet for a readiness summary."
+        : `Based on a relationship skills score of ${score}/100, you show ${level.toLowerCase()} readiness for a ${friend ? "strong friendship foundation" : "serious relationship"}.`,
+      strengths: [top ?? "Completion of structured self-assessment", "Knowing what matters to you"],
+      areas_to_develop: [low ?? "Continued self-reflection and growth", "Discussing your must-haves early"],
+      version: INSIGHTS_VERSION,
     },
   };
 }
@@ -146,6 +140,7 @@ export function validateAIResponse(data: any): AIInsights {
       summary: rr.summary as string,
       strengths: rr.strengths as string[],
       areas_to_develop: rr.areas_to_develop as string[],
+      version: INSIGHTS_VERSION,
     },
   };
 }
@@ -153,15 +148,17 @@ export function validateAIResponse(data: any): AIInsights {
 // ── Generate Insights ──────────────────────────────────────────
 
 /**
- * Generate AI-powered insights from blueprint results using the
+ * Generate AI-powered insights from a version 2 Blueprint using the
  * active provider (OpenAI by default, Mock in mock mode).
  *
  * NEVER throws — providers return a fallback on any error.
  */
 export async function generateInsights(
-  results: BlueprintResults, relationshipType: RelationshipType = "romantic",
+  profile: BlueprintProfile, relationshipType: RelationshipType = "romantic",
 ): Promise<AIInsights> {
-  return aiProvider.generateInsights(results, relationshipType);
+  const insights = await aiProvider.generateInsights(profile, relationshipType);
+  insights.relationshipReadiness = { ...insights.relationshipReadiness, version: INSIGHTS_VERSION };
+  return insights;
 }
 
 // ── Get or Generate with Caching ───────────────────────────────
@@ -217,15 +214,12 @@ export async function getOrGenerateInsights(
       console.warn("AI insights cache query error:", cacheError.message);
     }
 
-    // Skip cached fallback so MockProvider can regenerate proper insights
+    // Regenerate cached fallbacks and insights written from version 1 scores.
     const isCachedFallback = cachedRow?.blueprint_summary?.includes("temporarily unavailable");
+    const isOldVersion =
+      (cachedRow?.relationship_readiness as { version?: number } | null | undefined)?.version !== INSIGHTS_VERSION;
 
-    if (isCachedFallback) {
-      // Delete stale fallback so the INSERT below doesn't conflict
-      await supabase.from("ai_insights").delete().eq("session_id", sessionId);
-    }
-
-    if (cachedRow && !isCachedFallback) {
+    if (cachedRow && !isCachedFallback && !isOldVersion) {
       return {
         success: true,
         cached: true,
@@ -243,35 +237,19 @@ export async function getOrGenerateInsights(
       };
     }
 
-    // ── FETCH RESULTS ────────────────────────────────────────
-    const { data: resultRow, error: resultError } = await supabase
-      .from("blueprint_results")
-      .select("session_id, user_id, category_results, overall_score, overall_confidence, created_at, updated_at")
-      .eq("session_id", sessionId)
-      .eq("user_id", userId)
-      .single();
-
-    if (resultError || !resultRow) {
+    // ── BUILD THE BLUEPRINT ──────────────────────────────────
+    const profile = await loadBlueprintProfile(supabase, sessionId, userId);
+    if (!profile) {
       return { success: false, error: "Blueprint results not found for this session." };
     }
 
-    const results: BlueprintResults = {
-      sessionId: resultRow.session_id,
-      userId: resultRow.user_id,
-      categoryResults: resultRow.category_results,
-      overallScore: resultRow.overall_score,
-      overallConfidence: resultRow.overall_confidence,
-      completedAt: resultRow.updated_at ?? resultRow.created_at,
-    };
-
     // ── GENERATE ─────────────────────────────────────────────
-    const { data: sessionMode } = await supabase.from("assessment_sessions").select("mode").eq("id", sessionId).maybeSingle();
-    const relationshipType = sessionMode?.mode ?? "romantic";
-    const insights = await generateInsights(results, relationshipType);
+    const insights = await generateInsights(profile, profile.mode);
     insights.sessionId = sessionId;
 
     // ── STORE ────────────────────────────────────────────────
-    const { error: insertError } = await supabase.from("ai_insights").insert({
+    // Upsert: replaces a cached fallback or old-version row (migration 042).
+    const { error: insertError } = await supabase.from("ai_insights").upsert({
       user_id: userId,
       session_id: sessionId,
       blueprint_summary: insights.blueprintSummary,
@@ -280,7 +258,8 @@ export async function getOrGenerateInsights(
       reflection_questions: insights.reflectionQuestions,
       communication_recommendations: insights.communicationRecommendations,
       relationship_readiness: insights.relationshipReadiness,
-    });
+      generated_at: new Date().toISOString(),
+    }, { onConflict: "session_id" });
 
     if (insertError) {
       console.error("Failed to store AI insights:", insertError);

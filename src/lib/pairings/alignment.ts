@@ -1,5 +1,5 @@
 // ──────────────────────────────────────────────────────────────
-// SolidGround AI — Pairwise Alignment Match (version 2)
+// SolidGround AI — Pairwise Alignment Match (version 3)
 // ──────────────────────────────────────────────────────────────
 // Compares two people's answers question by question; see README.md.
 // Pure data transformation — no database calls, no side effects.
@@ -42,6 +42,7 @@ import {
   OPENNESS_QUESTIONS,
   SKILL_QUESTIONS,
 } from "./matching-config";
+import { priorityWeight } from "./priorities";
 
 /** questionId → raw answer. */
 export type Answers = ReadonlyMap<string, unknown>;
@@ -49,6 +50,8 @@ export type Answers = ReadonlyMap<string, unknown>;
 export interface MatchSide {
   results: BlueprintResults;
   answers: Answers;
+  /** Categories this person marked very important. Never stored in the result. */
+  priorities?: readonly string[];
 }
 
 export interface Match {
@@ -362,7 +365,8 @@ export function buildMatch(mode: RelationshipType, inviter: MatchSide, invitee: 
   for (const [categoryId, comparison] of comparisons) {
     const score = scores.get(categoryId);
     if (score == null) continue;
-    const weight = DEFAULT_WEIGHTS[categoryId] ?? 1;
+    const weight =
+      (DEFAULT_WEIGHTS[categoryId] ?? 1) * priorityWeight(categoryId, inviter.priorities ?? [], invitee.priorities ?? []);
     weightedSum += score * weight;
     totalWeight += weight;
     categoryAlignments.push({

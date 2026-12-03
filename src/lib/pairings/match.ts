@@ -72,21 +72,33 @@ export async function findMatchSession(
   return candidates[0] ?? null;
 }
 
-/** Compare two people. Throws if their answers cannot be read. */
+/**
+ * Categories a person marked very important (migration 042). Throws on error,
+ * like loadAnswers, so a failed read never silently changes a score.
+ */
+async function loadPriorities(service: SupabaseClient, userId: string): Promise<string[]> {
+  const { data, error } = await service.from("match_priorities").select("categories").eq("user_id", userId).maybeSingle();
+  if (error) throw new Error(`Priorities read failed: ${error.message}`);
+  return (data?.categories as string[] | null) ?? [];
+}
+
+/** Compare two people. Throws if their answers or priorities cannot be read. */
 export async function computeMatch(
   service: SupabaseClient,
   mode: RelationshipType,
   inviter: MatchPerson,
   invitee: MatchPerson,
 ): Promise<Match> {
-  const [inviterAnswers, inviteeAnswers] = await Promise.all([
+  const [inviterAnswers, inviteeAnswers, inviterPriorities, inviteePriorities] = await Promise.all([
     loadAnswers(service, inviter),
     loadAnswers(service, invitee),
+    loadPriorities(service, inviter.userId),
+    loadPriorities(service, invitee.userId),
   ]);
   return buildMatch(
     mode,
-    { results: inviter.results, answers: inviterAnswers },
-    { results: invitee.results, answers: inviteeAnswers },
+    { results: inviter.results, answers: inviterAnswers, priorities: inviterPriorities },
+    { results: invitee.results, answers: inviteeAnswers, priorities: inviteePriorities },
   );
 }
 

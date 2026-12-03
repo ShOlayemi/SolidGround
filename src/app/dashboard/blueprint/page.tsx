@@ -6,7 +6,7 @@ import { CATEGORY_ORDER, CATEGORY_LABELS, CATEGORY_DESCRIPTIONS, getQuestionsByC
 import { Button } from "@/components/ui/Button";
 import { ResetSessionButton } from "@/components/assessment/ResetSessionButton";
 import { ModeSelector } from "@/components/assessment/ModeSelector";
-import type { BlueprintResults } from "@/lib/scoring/types";
+import { loadBlueprintProfile } from "@/lib/scoring/load-profile";
 import { checkBlueprintLimit } from "@/lib/billing/middleware";
 import { UpgradePrompt } from "@/components/billing/UpgradePrompt";
 
@@ -51,6 +51,7 @@ export default async function BlueprintPage() {
 
   let completedSessionId: string | null = null;
   let completedResults: Awaited<ReturnType<typeof getResults>> | null = null;
+  let skillsScore: number | null = null;
 
   if (user) {
     // Find the most recent completed session
@@ -66,6 +67,7 @@ export default async function BlueprintPage() {
     if (completedSession) {
       completedSessionId = completedSession.id;
       completedResults = await getResults(completedSession.id);
+      skillsScore = (await loadBlueprintProfile(supabase, completedSession.id, user.id))?.skills.score ?? null;
     }
   }
 
@@ -79,7 +81,7 @@ export default async function BlueprintPage() {
       {hasCompletedResults ? (
         <CompletedView
           sessionId={completedSessionId!}
-          results={completedResults!.results!}
+          skillsScore={skillsScore}
           onResume={
             hasActiveSession ? (
               <ResumeView progress={progress} />
@@ -285,11 +287,11 @@ function getTotalQuestionCount(): number {
 
 function CompletedView({
   sessionId,
-  results,
+  skillsScore,
   onResume,
 }: {
   sessionId: string;
-  results: BlueprintResults;
+  skillsScore: number | null;
   onResume?: React.ReactNode;
 }) {
   return (
@@ -311,16 +313,14 @@ function CompletedView({
       </p>
 
       {/* Score preview */}
-      <div className="flex justify-center mb-10">
-        <div className="inline-flex items-center gap-3 bg-solid-surface border border-solid-border rounded-xl px-6 py-4">
-          <span className="text-[14px] text-solid-text-secondary">
-            Overall Compatibility Score
-          </span>
-          <span className="text-[28px] font-semibold tracking-tight text-solid-accent">
-            {results.overallScore}
-          </span>
+      {skillsScore !== null && (
+        <div className="flex justify-center mb-10">
+          <div className="inline-flex items-center gap-3 bg-solid-surface border border-solid-border rounded-xl px-6 py-4">
+            <span className="text-[14px] text-solid-text-secondary">Relationship Skills</span>
+            <span className="text-[28px] font-semibold tracking-tight text-solid-accent">{skillsScore}</span>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Actions */}
       <div className="flex flex-col sm:flex-row items-center justify-center gap-3">

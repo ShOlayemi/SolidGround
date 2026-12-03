@@ -6,9 +6,9 @@
 // and never throw — they return fallback content on any failure.
 // ──────────────────────────────────────────────────────────────
 
-import type { BlueprintResults } from "@/lib/scoring/types";
+import type { BlueprintProfile } from "@/lib/scoring/profile";
 import type { AIInsights, RelationshipType } from "@/types";
 
 export interface AIProvider {
-  generateInsights(results: BlueprintResults, relationshipType?: RelationshipType): Promise<AIInsights>;
+  generateInsights(profile: BlueprintProfile, relationshipType?: RelationshipType): Promise<AIInsights>;
 }

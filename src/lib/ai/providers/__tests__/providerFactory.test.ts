@@ -14,6 +14,7 @@ import type { AIProvider } from "../types";
 
 const { aiProvider } = await import("../../providerFactory");
 const { MockProvider } = await import("../MockProvider");
+const { buildBlueprintProfile } = await import("@/lib/scoring/profile");
 
 describe("AI provider factory", () => {
   it("selects MockProvider when NEXT_PUBLIC_AI_MODE=mock", () => {
@@ -23,14 +24,9 @@ describe("AI provider factory", () => {
   it("exposes the AIProvider interface", async () => {
     const provider = aiProvider as AIProvider;
     expect(typeof provider.generateInsights).toBe("function");
-    const insights = await provider.generateInsights({
-      sessionId: "session-alpha-1",
-      userId: "user-1",
-      categoryResults: [],
-      overallScore: 55,
-      overallConfidence: 80,
-      completedAt: "2026-08-01T00:00:00Z",
-    });
+    const insights = await provider.generateInsights(
+      buildBlueprintProfile({ sessionId: "session-alpha-1", mode: "romantic", answers: new Map() }),
+    );
     expect(insights.blueprintSummary.length).toBeGreaterThan(20);
   });
 });

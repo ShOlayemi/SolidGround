@@ -12,6 +12,8 @@ import type {
   BlueprintStatus,
 } from "@/types";
 import type { BlueprintResults, BlueprintResultRow, CategoryResult } from "@/lib/scoring/types";
+import { loadBlueprintProfile } from "@/lib/scoring/load-profile";
+import type { BlueprintProfile } from "@/lib/scoring/profile";
 
 export async function getDashboardData(): Promise<DashboardData> {
   const profile = await getProfile();
@@ -46,6 +48,7 @@ export async function getDashboardData(): Promise<DashboardData> {
   let completedSession: AssessmentSession | null = null;
   let assessmentProgress: AssessmentProgress | null = null;
   let latestResults: BlueprintResults | null = null;
+  let blueprint: BlueprintProfile | null = null;
   let blueprintStatus: BlueprintStatus = "not_started";
 
   try {
@@ -72,6 +75,7 @@ export async function getDashboardData(): Promise<DashboardData> {
         const sess = recentSession as AssessmentSession;
 
         if (sess.status === "completed") {
+          blueprint = await loadBlueprintProfile(supabase, sess.id, userId);
           blueprintStatus = "complete";
           completedSession = sess;
         } else if (sess.status === "in_progress" || sess.status === "not_started") {
@@ -176,6 +180,7 @@ export async function getDashboardData(): Promise<DashboardData> {
     completedSession,
     assessmentProgress,
     latestResults,
+    blueprint,
   };
 }
 

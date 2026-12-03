@@ -11,7 +11,7 @@
 // NEVER throws — returns fallback content on any failure.
 // ──────────────────────────────────────────────────────────────
 
-import type { BlueprintResults } from "@/lib/scoring/types";
+import type { BlueprintProfile } from "@/lib/scoring/profile";
 import type { AIInsights, RelationshipType } from "@/types";
 import { buildInsightsPrompt } from "../prompts";
 import { getOpenAI, fallbackInsights, validateAIResponse } from "../service";
@@ -23,10 +23,10 @@ export class OpenAIProvider implements AIProvider {
    *
    * NEVER throws — returns a fallback on any error.
    */
-  async generateInsights(results: BlueprintResults, relationshipType: RelationshipType = "romantic"): Promise<AIInsights> {
+  async generateInsights(profile: BlueprintProfile, relationshipType: RelationshipType = "romantic"): Promise<AIInsights> {
     try {
       const openai = getOpenAI();
-      const prompt = buildInsightsPrompt(results, relationshipType);
+      const prompt = buildInsightsPrompt(profile, relationshipType);
 
       const response = await openai.chat.completions.create({
         model: "gpt-4o-mini",
@@ -49,17 +49,17 @@ export class OpenAIProvider implements AIProvider {
       const rawContent = response.choices[0]?.message?.content;
       if (!rawContent) {
         console.warn("OpenAI returned empty content.");
-        return fallbackInsights(results.sessionId, results);
+        return fallbackInsights(profile.sessionId, profile, relationshipType);
       }
 
       const parsed = JSON.parse(rawContent);
       const validated = validateAIResponse(parsed);
-      validated.sessionId = results.sessionId;
+      validated.sessionId = profile.sessionId;
 
       return validated;
     } catch (err) {
       console.error("OpenAI generation error:", err);
-      return fallbackInsights(results.sessionId, results);
+      return fallbackInsights(profile.sessionId, profile, relationshipType);
     }
   }
 }

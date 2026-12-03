@@ -1,9 +1,11 @@
 import type { AlignmentResults, ConflictItem } from "@/types";
-import { MATCH_VERSION } from "./matching-config";
 
-/** False for matches scored before version 2 and not refreshed since. */
+/**
+ * False for matches scored before version 2 and not refreshed since: their
+ * text and labels use the old format. Versions 2 and later share one format.
+ */
 export function isCurrentMatch(alignment: AlignmentResults): boolean {
-  return alignment.version === MATCH_VERSION;
+  return (alignment.version ?? 0) >= 2;
 }
 
 /** Older reports put both people's private scores in the description. */

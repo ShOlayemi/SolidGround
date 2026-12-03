@@ -18,7 +18,7 @@ export default async function DashboardPage() {
   try {
     const data = await getDashboardData();
     const pairings = await getMyPairings();
-    const results = data.latestResults;
+    const results = data.blueprint;
     const sessionId = data.activeSession?.id ?? data.completedSession?.id;
     const mode: RelationshipType | undefined = data.completedSession?.mode ?? data.activeSession?.mode;
     const pLabel = partnerLabel(mode);
@@ -41,7 +41,7 @@ export default async function DashboardPage() {
         <div><p className="text-sm font-medium text-accent-600">SolidGround AI</p><h1 className="mt-2 text-3xl font-semibold tracking-tight text-text-primary">Welcome back, {name}</h1><p className="mt-2 text-text-secondary">Your {rLabel} intelligence, at a glance.</p></div>
       </header>
       <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
-        <Link href={results ? "/dashboard/scores" : "/dashboard/blueprint"}><StatCard variant="score" label={results ? "View your scores" : "Complete your Blueprint →"} score={results?.overallScore} empty={!results} /></Link>
+        <Link href={results ? "/dashboard/scores" : "/dashboard/blueprint"}><StatCard variant="score" label={results ? "Relationship skills" : "Complete your Blueprint →"} score={results?.skills.score ?? undefined} empty={!results} /></Link>
         <Link href="/dashboard/blueprint"><StatCard variant="progress" label={progress?.percentage === 100 ? "Completed ✓" : progress ? `${progress.totalAnswered} of ${progress.totalQuestions} questions` : "Start Assessment →"} percentage={progress?.percentage ?? 0} empty={!progress} /></Link>
         <Link href="/dashboard/pairings"><StatCard variant="metric" value={pairings.pairings?.length ?? 0} label={pairings.pairings?.length ? `${pLabel.charAt(0).toUpperCase() + pLabel.slice(1)} alignments` : `Invite your ${pLabel} →`} /></Link>
         <Link href="/dashboard/ai-insights"><StatCard variant="insight" icon={Sparkles} title={insights ? "AI insights ready" : "AI Insights"} body={insights ? "Explore your personalized relationship guidance." : results ? "Generate →" : "Complete your Blueprint first."} /></Link>
